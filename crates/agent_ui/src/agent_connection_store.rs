@@ -16,6 +16,7 @@ use crate::Agent;
 pub enum AgentConnectionEntry {
     Connecting {
         connect_task: Shared<Task<Result<AgentConnectedState, LoadError>>>,
+        _observe_result: Task<()>,
     },
     Connected(AgentConnectedState),
     Error {
@@ -38,7 +39,7 @@ pub enum AgentConnectionStatus {
 impl AgentConnectionEntry {
     pub fn wait_for_connection(&self) -> Shared<Task<Result<AgentConnectedState, LoadError>>> {
         match self {
-            AgentConnectionEntry::Connecting { connect_task } => connect_task.clone(),
+            AgentConnectionEntry::Connecting { connect_task, .. } => connect_task.clone(),
             AgentConnectionEntry::Connected(state) => Task::ready(Ok(state.clone())).shared(),
             AgentConnectionEntry::Error { error } => Task::ready(Err(error.clone())).shared(),
         }
@@ -167,6 +168,18 @@ impl AgentConnectionStore {
             .collect()
     }
 
+    pub(crate) fn forget_connection(
+        &mut self,
+        key: &Agent,
+        failed: &Entity<AgentConnectionEntry>,
+        cx: &mut Context<Self>,
+    ) {
+        if self.entries.get(key) == Some(failed) {
+            self.entries.remove(key);
+            cx.notify();
+        }
+    }
+
     pub fn restart_connection(
         &mut self,
         key: Agent,
@@ -197,57 +210,43 @@ impl AgentConnectionStore {
             self.start_connection(server, cx);
         let connect_task = connect_task.shared();
 
-        let entry = cx.new(|_cx| AgentConnectionEntry::Connecting {
-            connect_task: connect_task.clone(),
+        let slot = cx.reserve_entity::<AgentConnectionEntry>();
+        let observe_result = cx.spawn({
+            let key = key.clone();
+            let entry_id = slot.entity_id();
+            let connect_task = connect_task.clone();
+            async move |this, cx| {
+                let result = connect_task.await;
+                this.update(cx, |this, cx| {
+                    let Some(entry) = this
+                        .entries
+                        .get(&key)
+                        .filter(|entry| entry.entity_id() == entry_id)
+                    else {
+                        return;
+                    };
+                    let failed = result.is_err();
+                    entry.update(cx, |entry, cx| {
+                        *entry = match result {
+                            Ok(state) => AgentConnectionEntry::Connected(state),
+                            Err(error) => AgentConnectionEntry::Error { error },
+                        };
+                        cx.notify();
+                    });
+                    if failed {
+                        this.entries.remove(&key);
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }
         });
-
+        let entry = cx.insert_entity(slot, |_| AgentConnectionEntry::Connecting {
+            connect_task,
+            _observe_result: observe_result,
+        });
         self.entries.insert(key.clone(), entry.clone());
         cx.notify();
-
-        cx.spawn({
-            let key = key.clone();
-            let entry = entry.downgrade();
-            async move |this, cx| match connect_task.await {
-                Ok(connected_state) => {
-                    this.update(cx, move |this, cx| {
-                        if this.entries.get(&key) != entry.upgrade().as_ref() {
-                            return;
-                        }
-
-                        entry
-                            .update(cx, move |entry, cx| {
-                                if let AgentConnectionEntry::Connecting { .. } = entry {
-                                    *entry = AgentConnectionEntry::Connected(connected_state);
-                                    cx.notify();
-                                }
-                            })
-                            .ok();
-                        cx.notify();
-                    })
-                    .ok();
-                }
-                Err(error) => {
-                    this.update(cx, move |this, cx| {
-                        if this.entries.get(&key) != entry.upgrade().as_ref() {
-                            return;
-                        }
-
-                        entry
-                            .update(cx, move |entry, cx| {
-                                if let AgentConnectionEntry::Connecting { .. } = entry {
-                                    *entry = AgentConnectionEntry::Error { error };
-                                    cx.notify();
-                                }
-                            })
-                            .ok();
-                        this.entries.remove(&key);
-                        cx.notify();
-                    })
-                    .ok();
-                }
-            }
-        })
-        .detach();
 
         cx.spawn({
             let key = key.clone();
@@ -359,6 +358,9 @@ impl AgentConnectionStore {
             };
             let connection = result.map_err(|error| match error.downcast::<LoadError>() {
                 Ok(error) => error,
+                Err(error) if agent_servers::is_disconnect_error(&error) => {
+                    LoadError::TransportClosed(error.to_string().into())
+                }
                 Err(error) => LoadError::Other(error.to_string().into()),
             })?;
             let registered = this
@@ -442,6 +444,10 @@ mod tests {
                 0,
                 "restart preserves older views"
             );
+            store.update(cx, |store, cx| {
+                store.forget_connection(&Agent::Stub, &entry, cx);
+                assert_eq!(store.entry(&Agent::Stub), Some(&replacement_entry));
+            });
             if quitting {
                 cx.update(|cx| cx.shutdown());
                 assert_eq!(original.shutdown_calls(), 1);

@@ -61,7 +61,7 @@ use crate::{
 };
 use agent_settings::AgentSettings;
 use ai_onboarding::AgentPanelOnboarding;
-use anyhow::{Context as _, Result, anyhow};
+use anyhow::{Context as _, Result};
 #[cfg(feature = "audio")]
 use audio::{Audio, Sound};
 use chrono::{DateTime, Utc};
@@ -70,7 +70,7 @@ use cloud_api_types::Plan;
 use collections::HashMap;
 use editor::{Editor, MultiBuffer};
 use extension_host::ExtensionStore;
-use feature_flags::{AcpBetaFeatureFlag, CreateThreadToolFeatureFlag, FeatureFlagAppExt as _};
+use feature_flags::{AcpBetaFeatureFlag, FeatureFlagAppExt as _};
 
 use fs::Fs;
 use futures::FutureExt as _;
@@ -1222,6 +1222,16 @@ impl BaseView {
     }
 }
 
+/// A thread could not be created because of the project it was meant for.
+#[derive(Debug)]
+pub struct ProjectError(pub &'static str);
+
+impl fmt::Display for ProjectError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+
 pub struct AgentPanel {
     workspace: WeakEntity<Workspace>,
     /// Workspace id is used as a database key
@@ -1240,6 +1250,7 @@ pub struct AgentPanel {
     retained_threads: HashMap<ThreadId, Entity<ConversationView>>,
     terminals: HashMap<TerminalId, AgentTerminal>,
     pending_terminal_spawn: Option<TerminalId>,
+    pending_worktree_thread: std::sync::Weak<workspace::PendingWorktreeThread>,
     #[cfg(test)]
     test_terminal_spawn_gate: Option<futures::channel::oneshot::Receiver<()>>,
     new_thread_menu_handle: PopoverMenuHandle<ContextMenu>,
@@ -1290,7 +1301,7 @@ impl AgentPanel {
                 .map(|thread| {
                     let thread = thread.read(cx);
 
-                    let title = thread.title();
+                    let title = ThreadMetadataStore::title_for_thread(thread, active_thread_id, cx);
                     let work_dirs = thread.work_dirs().cloned();
                     SerializedActiveThread {
                         session_id: (!is_draft_active).then(|| thread.session_id().0.to_string()),
@@ -1319,7 +1330,7 @@ impl AgentPanel {
                         agent_type: active_thread_agent.clone(),
                         title: metadata
                             .as_ref()
-                            .and_then(|m| m.title.as_ref())
+                            .and_then(|m| m.title())
                             .map(|t| t.to_string()),
                         work_dirs: metadata.map(|m| m.folder_paths().serialize()),
                     })
@@ -1376,9 +1387,9 @@ impl AgentPanel {
                 })
                 .await;
 
-            let has_open_project = workspace
-                .read_with(cx, |workspace, cx| !workspace.root_paths(cx).is_empty())
-                .unwrap_or(false);
+            let (has_open_project, is_local) = workspace.read_with(cx, |workspace, cx| {
+                (!workspace.root_paths(cx).is_empty(), workspace.project().read(cx).is_local())
+            }).unwrap_or_default();
             let terminal_id_to_restore = if has_open_project {
                 serialized_panel
                     .as_ref()
@@ -1429,7 +1440,9 @@ impl AgentPanel {
                 None
             };
 
-            let thread_to_restore = if has_open_project && terminal_to_restore.is_none() {
+            let thread_to_restore = if terminal_to_restore.is_none()
+                && (has_open_project || is_local)
+            {
                 if let Some(info) = serialized_panel
                     .as_ref()
                     .and_then(|panel| panel.last_active_thread.as_ref())
@@ -1449,7 +1462,9 @@ impl AgentPanel {
                                 });
                                 primary
                                     .or(fallback)
-                                    .filter(|entry| !entry.archived)
+                                    .filter(|entry| {
+                                        !entry.archived && entry.is_projectless() != has_open_project
+                                    })
                                     .map(|entry| entry.thread_id)
                             });
                             match thread_id {
@@ -1568,13 +1583,14 @@ impl AgentPanel {
         })
     }
 
-    pub(crate) fn new(workspace: &Workspace, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub(crate) fn new(workspace: &Workspace, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let fs = workspace.app_state().fs.clone();
         let user_store = workspace.app_state().user_store.clone();
         let project = workspace.project();
         let language_registry = project.read(cx).languages().clone();
         let client = workspace.client().clone();
         let workspace_id = workspace.database_id();
+        let pending_worktree_thread = workspace.pending_worktree_thread.clone();
         let workspace = workspace.weak_handle();
 
         let context_server_registry =
@@ -1625,10 +1641,19 @@ impl AgentPanel {
                 _ => {}
             });
 
-        let _thread_metadata_store_subscription = cx.subscribe(
+        let _thread_metadata_store_subscription = cx.subscribe_in(
             &ThreadMetadataStore::global(cx),
-            |this, _store, event, cx| {
+            window,
+            |this, store, event, window, cx| {
                 let ThreadMetadataStoreEvent::ThreadArchived(thread_id) = event;
+                if this.active_thread_id(cx) == Some(*thread_id)
+                    && store
+                        .read(cx)
+                        .entry(*thread_id)
+                        .is_some_and(|thread| thread.is_projectless())
+                {
+                    this.clear_base_view(window, cx);
+                }
                 if this.remove_retained_thread(thread_id).is_some() {
                     cx.notify();
                 }
@@ -1661,6 +1686,7 @@ impl AgentPanel {
             retained_threads: HashMap::default(),
             terminals: HashMap::default(),
             pending_terminal_spawn: None,
+            pending_worktree_thread,
             #[cfg(test)]
             test_terminal_spawn_gate: None,
             new_thread_menu_handle: PopoverMenuHandle::default(),
@@ -1853,14 +1879,13 @@ impl AgentPanel {
     pub fn clear_base_view(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let old_view = std::mem::replace(&mut self.base_view, BaseView::Uninitialized);
         self.retain_running_thread(old_view, cx);
-        self.activate_draft(false, AgentThreadSource::AgentPanel, window, cx);
-        self.serialize(cx);
+        self.refresh_base_view_subscriptions(window, cx);
         cx.emit(AgentPanelEvent::ActiveViewChanged);
         cx.notify();
     }
 
     pub fn new_thread(&mut self, _action: &NewThread, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.has_open_project(cx) {
+        if !self.supports_agent_threads(cx) {
             return;
         }
 
@@ -1887,67 +1912,23 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.has_open_project(cx) {
+        if !self.supports_agent_threads(cx) {
             return;
         }
 
         self.set_last_created_entry_kind_from_user_action(AgentPanelEntryKind::Thread, cx);
 
-        if let Some(draft) = self.draft_thread.clone() {
-            self.reset_empty_thread_only_draft(&draft, cx);
-        }
-
-        // If the user is viewing a *parked* draft and the ephemeral
-        // new-draft slot is occupied, pressing `+` should just focus the
-        // ephemeral draft — not park it and create yet another empty one.
-        // This matches the mental model of `+` as "go to my new-thread
-        // slot". The parked draft will be put back into `retained_threads`
-        // by `set_base_view`'s `retain_running_thread` call.
-        if let Some(draft) = self.draft_thread.clone()
-            && self.active_thread_is_draft(cx)
-            && !self.active_view_is_new_draft(cx)
-            && *draft.read(cx).agent_key() == self.selected_agent
-        {
-            self.set_base_view(
-                BaseView::AgentThread {
-                    conversation_view: draft,
-                },
-                focus,
-                window,
-                cx,
-            );
-            return;
-        }
-
-        if let Some(draft) = self.draft_thread.clone() {
-            if self.draft_has_content(&draft, cx) {
-                let draft_id = draft.read(cx).thread_id;
-                self.draft_thread = None;
-                self._draft_editor_observation = None;
-                self.insert_retained_thread(draft_id, draft, cx);
-            } else if *draft.read(cx).agent_key() != self.selected_agent {
-                let old_draft_id = draft.read(cx).thread_id;
-                ThreadMetadataStore::global(cx).update(cx, |store, cx| {
-                    store.delete(old_draft_id, cx);
-                });
-                self.draft_thread = None;
-                self._draft_editor_observation = None;
-            }
-        }
+        self.park_draft(cx);
         self.activate_draft(focus, source, window, cx);
     }
 
-    /// An empty draft holds nothing worth keeping thread-only, and a new thread
-    /// should start on the defaults.
-    fn reset_empty_thread_only_draft(
-        &self,
-        draft: &Entity<ConversationView>,
-        cx: &mut Context<Self>,
-    ) {
-        if !self.draft_has_content(draft, cx)
-            && let Some(thread) = draft.read(cx).as_native_thread(cx)
-        {
-            thread.update(cx, |thread, cx| thread.reset_to_defaults(cx));
+    fn park_draft(&mut self, cx: &mut Context<Self>) {
+        // Every new thread is kept until the user removes it, so the current
+        // draft is parked even when it is empty.
+        if let Some(draft) = self.draft_thread.take() {
+            let draft_id = draft.read(cx).thread_id;
+            self._draft_editor_observation = None;
+            self.insert_retained_thread(draft_id, draft, cx);
         }
     }
 
@@ -1990,7 +1971,7 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.has_open_project(cx) {
+        if !self.supports_agent_threads(cx) {
             return;
         }
 
@@ -2010,7 +1991,11 @@ impl AgentPanel {
 
         let Some(metadata) = ThreadMetadataStore::try_global(cx)
             .and_then(|store| store.read(cx).entry(thread_id).cloned())
-            .filter(|m| m.is_draft())
+            .filter(|m| {
+                m.is_draft()
+                    && m.is_projectless()
+                        == (self.project.read(cx).is_local() && !self.has_open_project(cx))
+            })
         else {
             return;
         };
@@ -2054,12 +2039,234 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.has_open_project(cx) {
+        if !self.supports_agent_threads(cx) {
             return;
         }
 
         self.selected_agent = action.agent.clone().into();
         self.activate_new_thread(true, AgentThreadSource::AgentPanel, window, cx);
+    }
+
+    fn ensure_can_create_thread(
+        &self,
+        agent: &Agent,
+        work_dirs: &PathList,
+        cx: &App,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            if work_dirs.is_empty() {
+                self.project.read(cx).is_local() && !self.has_open_project(cx)
+            } else {
+                self.has_open_project(cx)
+            },
+            ProjectError("The project is no longer open")
+        );
+        anyhow::ensure!(
+            agent.is_native() || !self.project.read(cx).is_via_collab(),
+            ProjectError("External agents are unavailable in shared projects")
+        );
+        Ok(())
+    }
+
+    /// Starts a session that stays out of the panel and the thread list until
+    /// `adopt_prepared_thread`. Dropping the returned view closes the session.
+    pub fn prepare_thread(
+        &mut self,
+        agent: Agent,
+        work_dirs: PathList,
+        settings: crate::PreparedThreadSettings,
+        source: AgentThreadSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Entity<ConversationView>> {
+        self.ensure_can_create_thread(&agent, &work_dirs, cx)?;
+        let selected_agent = self.selected_agent.clone();
+        let thread = self.create_agent_thread_with_server(
+            agent,
+            None,
+            None,
+            Some(work_dirs),
+            None,
+            None,
+            None,
+            source,
+            window,
+            cx,
+        );
+        // Choosing an agent for a thread that may never be created is not a use of it.
+        self.set_selected_agent_and_persist(selected_agent, cx);
+        // The metadata store only sees the new view once effects flush, after this update.
+        thread.conversation_view.update(cx, |view, _| {
+            view.set_unlisted(true);
+            view.prepared_settings = Some(settings);
+        });
+        Ok(thread.conversation_view)
+    }
+
+    pub fn submit_automation(
+        &mut self,
+        view: Entity<ConversationView>,
+        title: SharedString,
+        content: Vec<acp_v2::ContentBlock>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<(ThreadId, Task<Result<()>>)> {
+        let (thread_id, thread, editor) = view.update(cx, |view, cx| {
+            if let Some(error) = view.take_model_selection_warning() {
+                anyhow::bail!("{error}");
+            }
+            anyhow::ensure!(!view.needs_authentication(), "The agent requires sign-in");
+            Ok::<_, anyhow::Error>((
+                view.thread_id,
+                view.root_thread_view()
+                    .context("The agent session failed to start")?,
+                view.message_editor(cx)
+                    .context("The message editor is unavailable")?,
+            ))
+        })?;
+        anyhow::ensure!(
+            !content.is_empty() && content.iter().all(acp_thread::content::can_convert_to_v1),
+            "The prompt contains unsupported content"
+        );
+        editor.update(cx, |editor, cx| editor.set_message(content, window, cx));
+        self.retain_prepared_thread(view, thread_id, title, cx);
+        let submission = thread.update(cx, |thread, cx| thread.submit_editor_prompt(window, cx));
+        let confirmed = cx.spawn(async move |_, _| {
+            anyhow::ensure!(submission.await?, "The prompt was not submitted");
+            Ok(())
+        });
+        Ok((thread_id, confirmed))
+    }
+
+    pub(crate) fn resume_workspace_tool_thread(
+        &mut self,
+        metadata: &crate::thread_metadata_store::ThreadMetadata,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<Entity<ConversationView>> {
+        if let Some(view) = self.conversation_view_for_id(&metadata.thread_id, cx) {
+            return Ok(view.clone());
+        }
+        let agent = Agent::from(metadata.agent_id.clone());
+        self.ensure_can_create_thread(&agent, metadata.folder_paths(), cx)?;
+        let selected_agent = self.selected_agent.clone();
+        let thread = self.create_agent_thread_with_server(
+            agent,
+            None,
+            Some(metadata.thread_id),
+            Some(metadata.folder_paths().clone()),
+            metadata.title(),
+            None,
+            None,
+            AgentThreadSource::AgentPanel,
+            window,
+            cx,
+        );
+        self.set_selected_agent_and_persist(selected_agent, cx);
+        self.insert_retained_thread(metadata.thread_id, thread.conversation_view.clone(), cx);
+        Ok(thread.conversation_view)
+    }
+
+    pub(crate) fn retain_prepared_thread(
+        &mut self,
+        view: Entity<ConversationView>,
+        thread_id: ThreadId,
+        title: SharedString,
+        cx: &mut Context<Self>,
+    ) {
+        view.update(cx, |view, cx| {
+            view.release_prepared_settings(cx);
+            view.set_unlisted(false);
+        });
+        ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+            store.list_conversation(view.clone(), cx);
+            store
+                .set_title_override(thread_id, title, cx)
+                .detach_and_log_err(cx);
+        });
+        self.insert_retained_thread(thread_id, view, cx);
+    }
+
+    pub fn adopt_prepared_thread(
+        &mut self,
+        conversation_view: Entity<ConversationView>,
+        send: bool,
+        // A prompt written before the session had an editor, sent once the session starts.
+        pending_prompt: Option<(String, Option<Vec<acp_v2::ContentBlock>>)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.set_last_created_entry_kind_from_user_action(AgentPanelEntryKind::Thread, cx);
+        self.park_draft(cx);
+        conversation_view.update(cx, |view, cx| {
+            view.set_unlisted(false);
+            view.commit_prepared_settings(cx);
+            if let Some((prompt, content)) = pending_prompt {
+                view.pending_initial_prompt = Some(prompt);
+                view.pending_initial_content = content;
+            }
+        });
+        if let Some(store) = ThreadMetadataStore::try_global(cx) {
+            store.update(cx, |store, cx| {
+                store.list_conversation(conversation_view.clone(), cx)
+            });
+        }
+        let agent = conversation_view.read(cx).agent_key().clone();
+        self.set_selected_agent_and_persist(agent, cx);
+        self.draft_thread = Some(conversation_view.clone());
+        self.observe_draft_editor(&conversation_view, cx);
+        self.set_base_view(
+            BaseView::AgentThread {
+                conversation_view: conversation_view.clone(),
+            },
+            true,
+            window,
+            cx,
+        );
+        if send && let Some(thread_view) = conversation_view.read(cx).root_thread_view() {
+            thread_view.update(cx, |thread_view, cx| thread_view.send(window, cx));
+        }
+    }
+
+    pub fn create_thread_from_prompt(
+        &mut self,
+        agent: Agent,
+        work_dirs: PathList,
+        prompt: String,
+        // Sent instead of `prompt` when the prompt has mentions or images, which plain text cannot carry.
+        content: Option<Vec<acp_v2::ContentBlock>>,
+        settings: crate::PreparedThreadSettings,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.ensure_can_create_thread(&agent, &work_dirs, cx)?;
+        self.set_last_created_entry_kind_from_user_action(AgentPanelEntryKind::Thread, cx);
+        self.park_draft(cx);
+        let draft = self.create_draft(
+            agent,
+            Some(work_dirs),
+            AgentThreadSource::Sidebar,
+            window,
+            cx,
+        );
+        draft.update(cx, |draft, _| {
+            draft.prepared_settings = Some(settings);
+            if !prompt.trim().is_empty()
+                || content.as_ref().is_some_and(|blocks| !blocks.is_empty())
+            {
+                draft.pending_initial_prompt = Some(prompt);
+                draft.pending_initial_content = content;
+            }
+        });
+        self.set_base_view(
+            BaseView::AgentThread {
+                conversation_view: draft,
+            },
+            true,
+            window,
+            cx,
+        );
+        Ok(())
     }
 
     fn set_selected_agent_and_persist(&mut self, agent: Agent, cx: &mut Context<Self>) {
@@ -2140,8 +2347,7 @@ impl AgentPanel {
     }
 
     pub fn should_create_terminal_for_new_entry(&self, cx: &App) -> bool {
-        self.last_created_entry_kind == AgentPanelEntryKind::Terminal
-            && self.project.read(cx).supports_terminal(cx)
+        self.last_created_entry_kind == AgentPanelEntryKind::Terminal && self.supports_terminal(cx)
     }
 
     fn set_last_created_entry_kind_from_user_action(
@@ -2434,25 +2640,6 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.close_terminal_internal(terminal_id, true, window, cx);
-    }
-
-    pub fn close_terminal_without_activating_draft(
-        &mut self,
-        terminal_id: TerminalId,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        self.close_terminal_internal(terminal_id, false, window, cx);
-    }
-
-    fn close_terminal_internal(
-        &mut self,
-        terminal_id: TerminalId,
-        activate_draft_after_close: bool,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
         let was_active = self.active_terminal_id() == Some(terminal_id);
 
         if self.pending_terminal_spawn == Some(terminal_id) {
@@ -2470,9 +2657,6 @@ impl AgentPanel {
         if was_active {
             self.base_view = BaseView::Uninitialized;
             self.refresh_base_view_subscriptions(window, cx);
-            if activate_draft_after_close {
-                self.activate_draft(false, AgentThreadSource::AgentPanel, window, cx);
-            }
         }
 
         cx.emit(AgentPanelEvent::EntryChanged);
@@ -3042,6 +3226,10 @@ impl AgentPanel {
         self.project.read(cx).visible_worktrees(cx).next().is_some()
     }
 
+    fn supports_agent_threads(&self, cx: &App) -> bool {
+        self.project.read(cx).is_local() || self.has_open_project(cx)
+    }
+
     fn ensure_native_agent_connection(&self, cx: &mut Context<Self>) {
         if !self.has_open_project(cx) {
             return;
@@ -3065,7 +3253,7 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.has_open_project(cx) {
+        if !self.supports_agent_threads(cx) {
             return;
         }
 
@@ -3122,33 +3310,36 @@ impl AgentPanel {
             if agent_matches
                 || has_editor_content
                 || draft.read(cx).has_pending_selections()
+                || draft.read(cx).has_saved_input()
                 || !draft_is_active
             {
                 return draft.clone();
             }
 
-            // Clean up the old empty draft's metadata so it doesn't
-            // linger as a ghost entry in the sidebar.
             let old_draft_id = draft.read(cx).thread_id;
-            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
-                store.delete(old_draft_id, cx);
-            });
-
             self.draft_thread = None;
             self._draft_editor_observation = None;
+            // The draft being replaced is empty, so it must not stay listed next to its
+            // replacement. Leaving it as the base view would retain it.
+            self.base_view = BaseView::Uninitialized;
+            if let Some(store) = ThreadMetadataStore::try_global(cx) {
+                store.update(cx, |store, cx| store.delete(old_draft_id, cx));
+            }
         }
 
+        self.create_draft(desired_agent, None, source, window, cx)
+    }
+
+    fn create_draft(
+        &mut self,
+        agent: Agent,
+        work_dirs: Option<PathList>,
+        source: AgentThreadSource,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<ConversationView> {
         let thread = self.create_agent_thread_with_server(
-            desired_agent,
-            None,
-            None,
-            None,
-            None,
-            None,
-            None,
-            source,
-            window,
-            cx,
+            agent, None, None, work_dirs, None, None, None, source, window, cx,
         );
 
         self.draft_thread = Some(thread.conversation_view.clone());
@@ -3291,8 +3482,7 @@ impl AgentPanel {
     }
 
     /// Moves a conversation view into the ephemeral `draft_thread` slot,
-    /// cleaning up any previous ephemeral draft and deleting the thread's
-    /// metadata so it no longer appears in the sidebar.
+    /// parking any previous ephemeral draft so it stays in the sidebar.
     fn set_ephemeral_draft(
         &mut self,
         conversation_view: Entity<ConversationView>,
@@ -3302,9 +3492,7 @@ impl AgentPanel {
             let old_id = old_draft.read(cx).thread_id;
             let new_id = conversation_view.read(cx).thread_id;
             if old_id != new_id {
-                ThreadMetadataStore::global(cx).update(cx, |store, cx| {
-                    store.delete(old_id, cx);
-                });
+                self.insert_retained_thread(old_id, old_draft, cx);
             }
             self._draft_editor_observation = None;
         }
@@ -3611,7 +3799,7 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if resume_thread_id.is_none() && !self.has_open_project(cx) {
+        if resume_thread_id.is_none() && !self.supports_agent_threads(cx) {
             return;
         }
 
@@ -3705,7 +3893,7 @@ impl AgentPanel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.has_open_project(cx) {
+        if !self.supports_agent_threads(cx) {
             return;
         }
 
@@ -4183,6 +4371,10 @@ impl AgentPanel {
             return ThreadTitleRegenerationResult::NotOpen;
         };
         let thread_id = conversation_view.read(cx).parent_id();
+        let starting_override = ThreadMetadataStore::global(cx)
+            .read(cx)
+            .entry(thread_id)
+            .and_then(|metadata| metadata.title_override.clone());
         thread.update(cx, |thread, cx| {
             if thread.is_generating_title() {
                 ThreadTitleRegenerationResult::AlreadyGenerating
@@ -4190,7 +4382,7 @@ impl AgentPanel {
                 ThreadTitleRegenerationResult::NoModel
             } else if thread.regenerate_title_with_callback(cx, move |title, cx| {
                 ThreadMetadataStore::global(cx).update(cx, |store, cx| {
-                    store.set_generated_title(thread_id, title, cx);
+                    store.set_generated_title(thread_id, title, starting_override.as_ref(), cx);
                 });
             }) {
                 ThreadTitleRegenerationResult::Started
@@ -4760,7 +4952,7 @@ impl AgentPanel {
         cx.observe_in(
             &conversation_view,
             window,
-            |this, server_view, window, cx| {
+            |this, server_view, _window, cx| {
                 let is_active = this
                     .active_conversation_view()
                     .is_some_and(|active| active.entity_id() == server_view.entity_id());
@@ -4770,15 +4962,10 @@ impl AgentPanel {
                 } else {
                     cx.emit(AgentPanelEvent::EntryChanged);
                 }
-                this.ensure_sibling_host_installed(&server_view, window, cx);
                 cx.notify();
             },
         )
         .detach();
-
-        // Try installing the host eagerly as well, in case the connection is
-        // already established by the time the observe fires.
-        self.ensure_sibling_host_installed(&conversation_view, window, cx);
 
         if let Some(model) = model_override {
             // The native thread is constructed asynchronously after the
@@ -4804,25 +4991,29 @@ impl AgentPanel {
         AgentThread { conversation_view }
     }
 
-    fn ensure_sibling_host_installed(
-        &self,
-        conversation_view: &Entity<ConversationView>,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        if !cx.has_flag::<CreateThreadToolFeatureFlag>() {
-            return;
+    fn empty_thread_title(&self, cx: &App) -> SharedString {
+        let view = self.active_conversation_view().map(|view| view.read(cx));
+        let agent = view
+            .map(|view| view.agent_key())
+            .unwrap_or(&self.selected_agent);
+        if let Some(view) = view {
+            if let Some(metadata) = ThreadMetadataStore::try_global(cx)
+                .and_then(|store| store.read(cx).entry(view.thread_id))
+                && (!metadata.is_draft() || metadata.title_override.is_some())
+            {
+                return metadata.display_title();
+            }
+            if let Some(label) =
+                crate::draft_prompt_store::display_label_for_draft(Some(self), view.thread_id, cx)
+            {
+                return label;
+            }
         }
-        let Some(native_connection) = conversation_view.read(cx).as_native_connection(cx) else {
-            return;
-        };
-        let host = Rc::new(AgentPanelSiblingHost::new(
-            cx.weak_entity(),
-            window.window_handle(),
-        )) as Rc<dyn agent::SiblingThreadHost>;
-        native_connection.0.update(cx, |native_agent, _cx| {
-            native_agent.set_sibling_thread_host(host);
-        });
+        crate::draft_prompt_store::empty_draft_placeholder_label(
+            self.workspace.upgrade().as_ref(),
+            &agent.id(),
+            cx,
+        )
     }
 
     fn active_thread_has_messages(&self, cx: &App) -> bool {
@@ -4876,7 +5067,7 @@ pub(crate) fn apply_native_model_override(
     });
 }
 
-fn parse_provider_slash_model(input: &str) -> Option<language_model::SelectedModel> {
+pub(crate) fn parse_provider_slash_model(input: &str) -> Option<language_model::SelectedModel> {
     let (provider, model) = input.split_once('/')?;
     if provider.is_empty() || model.is_empty() {
         return None;
@@ -4885,201 +5076,6 @@ fn parse_provider_slash_model(input: &str) -> Option<language_model::SelectedMod
         provider: language_model::LanguageModelProviderId::from(provider.to_string()),
         model: language_model::LanguageModelId::from(model.to_string()),
     })
-}
-
-/// Bridges agent-side `SiblingThreadHost` calls to `AgentPanel`. Constructed
-/// and installed on a `NativeAgent` by the agent panel when a native-agent
-/// thread is created.
-pub(crate) struct AgentPanelSiblingHost {
-    panel: WeakEntity<AgentPanel>,
-    window: gpui::AnyWindowHandle,
-}
-
-impl AgentPanelSiblingHost {
-    pub(crate) fn new(panel: WeakEntity<AgentPanel>, window: gpui::AnyWindowHandle) -> Self {
-        Self { panel, window }
-    }
-}
-
-impl agent::SiblingThreadHost for AgentPanelSiblingHost {
-    fn create_sibling_thread(
-        &self,
-        request: agent::SiblingThreadRequest,
-        cx: &mut gpui::AsyncApp,
-    ) -> Task<Result<agent::SiblingThreadInfo>> {
-        let panel = self.panel.clone();
-        let window = self.window;
-        cx.spawn(async move |cx| {
-            let agent_choice = match request.agent_id.as_deref() {
-                None => None,
-                Some(id) if id == agent::ZED_AGENT_ID.as_ref() => Some(Agent::NativeAgent),
-                Some(id) => {
-                    // Reject unknown agent ids up front so the model gets a
-                    // structured error pointing at `list_agents_and_models`,
-                    // rather than a thread that silently fails to launch in
-                    // the user's sidebar.
-                    let known = panel
-                        .read_with(cx, |panel, cx| {
-                            let store = panel.project.read(cx).agent_server_store().clone();
-                            store
-                                .read(cx)
-                                .external_agents()
-                                .any(|known_id| known_id.0.as_ref() == id)
-                        })
-                        .unwrap_or(false);
-                    if !known {
-                        return Err(anyhow!(
-                            "Unknown agent id {id:?}. Call `list_agents_and_models` \
-                             to see the agents available for `create_thread`."
-                        ));
-                    }
-                    Some(Agent::Custom {
-                        id: project::AgentId(id.to_string().into()),
-                    })
-                }
-            };
-
-            let initial_content = AgentInitialContent::ContentBlock {
-                blocks: vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
-                    request.prompt.clone(),
-                ))],
-                auto_submit: true,
-            };
-
-            let title: SharedString = request.title.clone();
-            let options = CreateThreadOptions {
-                title: Some(title.clone()),
-                initial_content: Some(initial_content),
-                agent: agent_choice.clone(),
-                model: request.model.clone(),
-                work_dirs: None,
-            };
-
-            // If the caller asked for a fresh worktree, open a new workspace
-            // backed by a linked git worktree of each git repo in the parent
-            // project — the same flow the user gets when they pick "Create
-            // worktree" from the worktree picker. The sibling thread is then
-            // created inside the new workspace's agent panel, so it lives
-            // alongside any threads the user would create there manually.
-            let mut worktree_warning: Option<String> = None;
-            let target_panel = if request.use_new_worktree {
-                let workspace = panel.read_with(cx, |panel, _cx| panel.workspace.clone())?;
-                let workspace = workspace
-                    .upgrade()
-                    .ok_or_else(|| anyhow!("Source workspace is no longer available"))?;
-                // The branch target follows the existing UI semantics: when
-                // `base_ref` is set, treat it as the ref to base off of
-                // (resolved like `git switch --detach <ref>`); otherwise base
-                // off the current HEAD. Either way the new worktrees are in
-                // detached HEAD state — the agent can attach to a branch via
-                // git afterwards.
-                let branch_target = match request.base_ref.as_ref() {
-                    Some(ref_name) => zed_actions::NewWorktreeBranchTarget::ExistingBranch {
-                        name: ref_name.clone(),
-                    },
-                    None => zed_actions::NewWorktreeBranchTarget::CurrentBranch,
-                };
-                let action = zed_actions::CreateWorktree {
-                    worktree_name: request.worktree_name.clone(),
-                    branch_target,
-                };
-                let creation = window.update(cx, |_root, window, cx| {
-                    workspace.update(cx, |workspace, cx| {
-                        git_ui_core::worktree_service::create_worktree_workspace(
-                            workspace, &action, window, None, cx,
-                        )
-                    })
-                })?;
-                let created = creation
-                    .await
-                    .context("failed to create worktree workspace")?;
-                // The creation flow tells us when the project had multiple
-                // worktrees of the same underlying repo, which it consolidates
-                // into one new worktree — flag it so the calling agent knows
-                // the result may not reflect every source worktree's state.
-                if created.consolidated_worktrees {
-                    worktree_warning = Some(
-                        "The project contained multiple worktrees backed by the same git \
-                         repository, so they were consolidated into a single new worktree. \
-                         The new thread's worktree is based on one of them and may not \
-                         reflect the exact state of the others."
-                            .to_string(),
-                    );
-                }
-                // Locate the agent panel on the new workspace. We rely on
-                // the panel having registered by the time
-                // `create_worktree_workspace` returns — `open_worktree_workspace`
-                // explicitly awaits `take_panels_task` and the initial scan.
-                created
-                    .workspace
-                    .read_with(cx, |workspace, cx| workspace.panel::<AgentPanel>(cx))
-                    .ok_or_else(|| anyhow!("new workspace did not register an agent panel"))?
-                    .downgrade()
-            } else {
-                panel.clone()
-            };
-            // Both the source panel and any newly-opened worktree workspace
-            // live in the same OS window (the new workspace is a tab on the
-            // existing MultiWorkspace), so the original window handle is
-            // still the right context for the `create_thread_with_options`
-            // call regardless of which panel ends up the target.
-            let target_window = window;
-
-            // We deliberately don't wait for the new thread's session to
-            // become available here: there are currently no agent tools that
-            // operate on sibling threads by session ID, so requiring one would
-            // just introduce a race for no benefit.
-            let resolved_agent_id = target_window.update(cx, |_root, window, cx| {
-                target_panel.update(cx, |panel, cx| {
-                    panel.create_thread_with_options(
-                        options,
-                        AgentThreadSource::AgentPanel,
-                        window,
-                        cx,
-                    );
-                    let resolved_agent = agent_choice
-                        .clone()
-                        .unwrap_or_else(|| panel.selected_agent.clone());
-                    resolved_agent.id()
-                })
-            })??;
-
-            Ok(agent::SiblingThreadInfo {
-                title,
-                agent_id: resolved_agent_id.0.to_string(),
-                model: request.model,
-                warning: worktree_warning,
-            })
-        })
-    }
-
-    fn list_available_agents(&self, cx: &mut App) -> Result<agent::AvailableAgents> {
-        let panel = self
-            .panel
-            .upgrade()
-            .ok_or_else(|| anyhow!("Agent panel is no longer available"))?;
-
-        let mut agents = vec![agent::available_native_agent(cx)];
-
-        let project = panel.read(cx).project.clone();
-        let agent_server_store = project.read(cx).agent_server_store().clone();
-        let store = agent_server_store.read(cx);
-        for agent_id in store.external_agents() {
-            let display = store
-                .agent_display_name(agent_id)
-                .unwrap_or_else(|| agent_id.0.clone());
-            agents.push(agent::AvailableAgent {
-                id: agent_id.0.to_string(),
-                name: display,
-                is_native: false,
-                // External agents pick their own models dynamically; we don't
-                // try to enumerate them ahead of time.
-                models: Vec::new(),
-            });
-        }
-
-        Ok(agent::AvailableAgents { agents })
-    }
 }
 
 impl Focusable for AgentPanel {
@@ -5104,6 +5100,9 @@ impl EventEmitter<PanelEvent> for AgentPanel {}
 impl EventEmitter<AgentPanelEvent> for AgentPanel {}
 
 impl Panel for AgentPanel {
+    fn suppresses_welcome_page(&self, cx: &App) -> bool {
+        self.active_thread_id(cx).is_some() && !self.has_open_project(cx)
+    }
     fn persistent_name() -> &'static str {
         "AgentPanel"
     }
@@ -5225,8 +5224,10 @@ impl Panel for AgentPanel {
 
 impl AgentPanel {
     fn ensure_thread_initialized(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if matches!(self.base_view, BaseView::Uninitialized) {
-            if self.pending_terminal_spawn.is_some() {
+        if self.has_open_project(cx) && matches!(self.base_view, BaseView::Uninitialized) {
+            if self.pending_terminal_spawn.is_some()
+                || self.pending_worktree_thread.upgrade().is_some()
+            {
                 return;
             }
             if self.should_create_terminal_for_new_entry(cx) {
@@ -5478,7 +5479,7 @@ impl AgentPanel {
         matches!(
             self.visible_surface(),
             VisibleSurface::AgentThread(_) | VisibleSurface::Terminal(_)
-        ) && self.has_open_project(cx)
+        ) && self.supports_agent_threads(cx)
             && !self.is_title_editor_focused(window, cx)
     }
 
@@ -6018,7 +6019,7 @@ impl AgentPanel {
 
         let focus_handle = self.focus_handle(cx);
 
-        let can_create_entries = self.has_open_project(cx);
+        let can_create_entries = self.supports_agent_threads(cx);
         let supports_terminal = self.supports_terminal(cx);
         let showing_terminal = matches!(self.visible_surface(), VisibleSurface::Terminal(_));
 
@@ -6234,8 +6235,6 @@ impl AgentPanel {
         } else {
             self.selected_agent.icon()
         };
-        let selected_agent_label_for_tooltip = selected_agent_label.clone();
-
         let selected_agent = div()
             .id("selected_agent_icon")
             .px_0p5()
@@ -6252,12 +6251,7 @@ impl AgentPanel {
                 })
             })
             .tooltip(move |_, cx| {
-                Tooltip::with_meta(
-                    selected_agent_label_for_tooltip.clone(),
-                    None,
-                    "Selected Agent",
-                    cx,
-                )
+                Tooltip::with_meta(selected_agent_label.clone(), None, "Selected Agent", cx)
             });
 
         let selected_agent = if is_thread_loading {
@@ -6314,7 +6308,7 @@ impl AgentPanel {
             .justify_between();
 
         let empty_thread_title = matches!(mode, ToolbarMode::EmptyThread).then(|| {
-            Label::new(format!("New {} Thread", selected_agent_label))
+            Label::new(self.empty_thread_title(cx))
                 .color(Color::Muted)
                 .truncate()
                 .into_any_element()
@@ -6793,6 +6787,17 @@ impl Render for AgentPanel {
             .child(self.render_toolbar(window, cx))
             .children(self.render_new_user_onboarding(window, cx))
             .map(|parent| match self.visible_surface() {
+                VisibleSurface::Uninitialized
+                    if self.project.read(cx).is_local() && !self.has_open_project(cx) =>
+                {
+                    parent.child(v_flex().flex_1().items_center().justify_center().child(
+                        Button::new("start-projectless-thread", "New Thread").on_click(
+                            cx.listener(|this, _, window, cx| {
+                                this.new_thread(&NewThread, window, cx)
+                            }),
+                        ),
+                    ))
+                }
                 VisibleSurface::Uninitialized if !self.has_open_project(cx) => {
                     parent.child(self.render_no_project_state(cx))
                 }
@@ -7875,6 +7880,26 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_panel_activation_after_cancelled_worktree_thread(cx: &mut TestAppContext) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        let pending_thread = Arc::new(workspace::PendingWorktreeThread);
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.pending_worktree_thread = Arc::downgrade(&pending_thread);
+            panel.selected_agent = Agent::Stub;
+            panel.set_active(true, window, cx);
+            assert!(panel.active_conversation_view().is_none());
+            panel.set_active(false, window, cx);
+        });
+
+        drop(pending_thread);
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.set_active(true, window, cx)
+        });
+        cx.run_until_parked();
+        assert!(panel.read_with(&cx, |panel, cx| panel.active_agent_thread(cx).is_some()));
+    }
+
+    #[gpui::test]
     async fn test_pending_terminal_restore_prevents_initial_terminal_creation(
         cx: &mut TestAppContext,
     ) {
@@ -8328,8 +8353,11 @@ mod tests {
             );
         });
 
-        // Serialize without ever sending a message, so no thread metadata exists.
+        let thread_id = crate::test_support::active_thread_id(&panel, cx);
         panel.update(cx, |panel, cx| panel.serialize(cx));
+        cx.update(|_, cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| store.delete(thread_id, cx))
+        });
         cx.run_until_parked();
 
         let async_cx = cx.update(|window, cx| window.to_async(cx));
@@ -8538,6 +8566,9 @@ mod tests {
         message_editor.update_in(cx, |editor, window, cx| {
             editor.set_text("fresh prompt", window, cx);
         });
+        panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.empty_thread_title(cx).as_ref(), "fresh prompt");
+        });
         let blocks = panel.read_with(cx, |panel, cx| {
             panel
                 .draft_prompt_blocks_if_in_memory(thread_id, cx)
@@ -8556,6 +8587,16 @@ mod tests {
         });
         message_editor.update_in(cx, |editor, window, cx| {
             editor.set_text("", window, cx);
+        });
+        let store = cx.update(|_, cx| ThreadMetadataStore::global(cx));
+        store
+            .update(cx, |store, cx| {
+                store.set_title_override(thread_id, "Running server".into(), cx)
+            })
+            .await
+            .unwrap();
+        panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.empty_thread_title(cx).as_ref(), "Running server");
         });
         let blocks = panel.read_with(cx, |panel, cx| {
             panel
@@ -9411,6 +9452,18 @@ mod tests {
 
     #[gpui::test]
     async fn test_reloaded_ephemeral_draft_preserves_original_agent(cx: &mut TestAppContext) {
+        assert_reloaded_draft_preserves_agent_and_prompt(&[Path::new("/project")], cx).await;
+    }
+
+    #[gpui::test]
+    async fn test_projectless_draft_survives_panel_reload(cx: &mut TestAppContext) {
+        assert_reloaded_draft_preserves_agent_and_prompt(&[], cx).await;
+    }
+
+    async fn assert_reloaded_draft_preserves_agent_and_prompt(
+        roots: &[&Path],
+        cx: &mut TestAppContext,
+    ) {
         init_test(cx);
         cx.update(|cx| {
             agent::ThreadStore::init_global(cx);
@@ -9419,7 +9472,7 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         fs.insert_tree("/project", json!({ "file.txt": "" })).await;
-        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        let project = Project::test(fs, roots.iter().copied(), cx).await;
 
         let multi_workspace =
             cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
@@ -9487,6 +9540,14 @@ mod tests {
                 draft_thread_id,
                 "restored draft should have the same ThreadId"
             );
+            let thread_view = draft_view
+                .read(cx)
+                .root_thread_view()
+                .expect("restored draft connected");
+            assert_eq!(
+                thread_view.read(cx).message_editor.read(cx).text(cx),
+                "pinned to stub"
+            );
             assert_eq!(
                 draft_view.read(cx).agent_key(),
                 &Agent::Stub,
@@ -9497,7 +9558,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_empty_workspace_does_not_create_agent_entries(cx: &mut TestAppContext) {
+    async fn test_projectless_threads_start_on_request(cx: &mut TestAppContext) {
         init_test(cx);
         cx.update(|cx| {
             agent::ThreadStore::init_global(cx);
@@ -9533,11 +9594,10 @@ mod tests {
         });
 
         panel.update_in(cx, |panel, window, cx| {
-            panel.new_thread(&NewThread, window, cx);
-            panel.activate_draft(true, AgentThreadSource::AgentPanel, window, cx);
+            panel.last_created_entry_kind = AgentPanelEntryKind::Terminal;
             panel.new_external_agent_thread(
                 &NewExternalAgentThread {
-                    agent: AgentId::new("external-agent"),
+                    agent: AgentId::new("stub"),
                 },
                 window,
                 cx,
@@ -9546,14 +9606,15 @@ mod tests {
         cx.run_until_parked();
 
         panel.read_with(cx, |panel, cx| {
-            assert!(
-                panel.active_conversation_view().is_none(),
-                "empty workspaces should not create agent threads"
+            let thread = panel
+                .active_agent_thread(cx)
+                .expect("started folderless session")
+                .read(cx);
+            assert_eq!(
+                thread.work_dirs(),
+                Some(&panel.project.read(cx).default_path_list(cx))
             );
-            assert!(
-                panel.draft_thread.is_none(),
-                "empty workspaces should not create draft threads"
-            );
+            assert!(panel.draft_thread.is_some());
             assert!(
                 panel.terminals(cx).is_empty(),
                 "empty workspaces should not create agent panel terminals"
@@ -12153,6 +12214,65 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_switching_agent_keeps_disconnected_draft_with_saved_input(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, mut cx) = setup_panel(cx).await;
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.open_draft_with_server(
+                Rc::new(StubAgentServer::new(
+                    StubAgentConnection::new().with_receipt_submissions(true),
+                )),
+                window,
+                cx,
+            );
+        });
+        cx.run_until_parked();
+        let draft = panel.read_with(&cx, |panel, _| {
+            panel
+                .active_conversation_view()
+                .expect("conversation")
+                .clone()
+        });
+        let message_editor = panel.read_with(&cx, |panel, cx| {
+            panel
+                .active_thread_view(cx)
+                .expect("thread view")
+                .read(cx)
+                .message_editor
+                .clone()
+        });
+        message_editor.update_in(&mut cx, |editor, window, cx| {
+            editor.set_text("unsent prompt", window, cx);
+        });
+        let thread = draft.read_with(&cx, |view, cx| view.root_thread(cx).expect("thread"));
+        thread.update(&mut cx, |thread, cx| {
+            thread.handle_connection_lost(cx);
+            cx.emit(acp_thread::AcpThreadEvent::LoadError(
+                acp_thread::LoadError::Other("connection lost".into()),
+            ));
+        });
+        cx.run_until_parked();
+        assert!(draft.read_with(&cx, |view, _| view.has_saved_input()));
+
+        panel.update_in(&mut cx, |panel, window, cx| {
+            panel.selected_agent = Agent::NativeAgent;
+            panel.activate_draft(false, AgentThreadSource::AgentPanel, window, cx);
+        });
+        cx.run_until_parked();
+
+        let thread_id = draft.read_with(&cx, |view, _| view.thread_id);
+        cx.update(|_, cx| {
+            assert!(
+                ThreadMetadataStore::global(cx)
+                    .read(cx)
+                    .entry(thread_id)
+                    .is_some()
+            );
+        });
+    }
+
+    #[gpui::test]
     async fn test_disconnected_saved_input_is_not_evicted_as_idle(cx: &mut TestAppContext) {
         let (panel, mut cx) = setup_panel(cx).await;
         let connection = StubAgentConnection::new()
@@ -13180,6 +13300,145 @@ mod tests {
     }
 
     #[gpui::test]
+    async fn test_prepared_thread_is_unlisted_until_adopted(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        cx.update(|cx| {
+            agent::ThreadStore::init_global(cx);
+            language_model::LanguageModelRegistry::test(cx);
+            <dyn fs::Fs>::set_global(fs.clone(), cx);
+        });
+        fs.insert_tree("/project", json!({ "file.txt": "" })).await;
+        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
+        let multi_workspace =
+            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace
+            .read_with(cx, |multi_workspace, _cx| {
+                multi_workspace.workspace().clone()
+            })
+            .unwrap();
+        workspace.update(cx, |workspace, _cx| {
+            workspace.set_random_database_id();
+        });
+        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
+        let panel = workspace.update_in(cx, |workspace, window, cx| {
+            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
+            workspace.add_panel(panel.clone(), window, cx);
+            panel
+        });
+        cx.run_until_parked();
+        let work_dirs = PathList::new(&[Path::new("/project")]);
+
+        let prepared = panel
+            .update_in(cx, |panel, window, cx| {
+                panel.prepare_thread(
+                    Agent::Stub,
+                    work_dirs.clone(),
+                    Default::default(),
+                    AgentThreadSource::ThreadModal,
+                    window,
+                    cx,
+                )
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let thread_id = prepared.read_with(cx, |view, _| view.thread_id);
+        prepared.read_with(cx, |view, cx| {
+            assert!(view.message_editor(cx).is_some(), "session should start");
+        });
+        panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.selected_agent, Agent::NativeAgent);
+            assert!(
+                !panel
+                    .conversation_views()
+                    .iter()
+                    .any(|view| view.entity_id() == prepared.entity_id())
+            );
+            assert!(
+                ThreadMetadataStore::global(cx)
+                    .read(cx)
+                    .entry(thread_id)
+                    .is_none()
+            );
+        });
+
+        let discarded = panel
+            .update_in(cx, |panel, window, cx| {
+                panel.prepare_thread(
+                    Agent::Stub,
+                    work_dirs.clone(),
+                    Default::default(),
+                    AgentThreadSource::ThreadModal,
+                    window,
+                    cx,
+                )
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let discarded_id = discarded.read_with(cx, |view, _| view.thread_id);
+        let weak_discarded = discarded.downgrade();
+        drop(discarded);
+        cx.run_until_parked();
+        assert!(
+            weak_discarded.upgrade().is_none(),
+            "the caller holds the only handle to a prepared thread"
+        );
+        cx.update(|_, cx| {
+            assert!(
+                ThreadMetadataStore::global(cx)
+                    .read(cx)
+                    .entry(discarded_id)
+                    .is_none()
+            );
+        });
+
+        panel.update_in(cx, |panel, window, cx| {
+            panel.adopt_prepared_thread(prepared.clone(), false, None, window, cx);
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, cx| {
+            assert_eq!(panel.selected_agent, Agent::Stub);
+            assert_eq!(panel.active_thread_id(cx), Some(thread_id));
+            assert!(
+                ThreadMetadataStore::global(cx)
+                    .read(cx)
+                    .entry(thread_id)
+                    .is_some()
+            );
+        });
+
+        // A thread adopted before its session starts, as when the agent asks for a sign-in first.
+        panel.update_in(cx, |panel, window, cx| {
+            let waiting = panel
+                .prepare_thread(
+                    Agent::Stub,
+                    work_dirs.clone(),
+                    Default::default(),
+                    AgentThreadSource::ThreadModal,
+                    window,
+                    cx,
+                )
+                .unwrap();
+            let prompt = Some(("written before sign-in".to_string(), None));
+            panel.adopt_prepared_thread(waiting, false, prompt, window, cx);
+        });
+        cx.run_until_parked();
+        panel.read_with(cx, |panel, cx| {
+            let thread = panel.active_agent_thread(cx).unwrap();
+            assert_eq!(
+                thread
+                    .read(cx)
+                    .entries()
+                    .iter()
+                    .filter_map(|entry| entry.user_message())
+                    .count(),
+                1,
+                "the prompt should be sent once the session starts"
+            );
+        });
+    }
+
+    #[gpui::test]
     async fn test_draft_replaced_when_selected_agent_changes(cx: &mut TestAppContext) {
         init_test(cx);
         let fs = FakeFs::new(cx.executor());
@@ -13358,116 +13617,6 @@ mod tests {
             active_text, None,
             "fresh ephemeral draft should start empty, not carry the parked draft's prompt"
         );
-    }
-
-    /// When the user is viewing a *parked* draft (selected from the
-    /// sidebar) and presses `+`, the panel should just focus the
-    /// ephemeral new-draft slot — not park it and create yet another
-    /// empty draft. `+` is "go to my new-thread slot", not "reset state".
-    #[gpui::test]
-    async fn test_plus_with_parked_draft_active_focuses_ephemeral(cx: &mut TestAppContext) {
-        init_test(cx);
-        let fs = FakeFs::new(cx.executor());
-        cx.update(|cx| {
-            agent::ThreadStore::init_global(cx);
-            language_model::LanguageModelRegistry::test(cx);
-            <dyn fs::Fs>::set_global(fs.clone(), cx);
-        });
-
-        fs.insert_tree("/project", json!({ "file.txt": "" })).await;
-        let project = Project::test(fs.clone(), [Path::new("/project")], cx).await;
-        let multi_workspace =
-            cx.add_window(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
-        let workspace = multi_workspace
-            .read_with(cx, |multi_workspace, _cx| {
-                multi_workspace.workspace().clone()
-            })
-            .unwrap();
-        workspace.update(cx, |workspace, _cx| workspace.set_random_database_id());
-        let cx = &mut VisualTestContext::from_window(multi_workspace.into(), cx);
-        let panel = workspace.update_in(cx, |workspace, window, cx| {
-            let panel = cx.new(|cx| AgentPanel::new(workspace, window, cx));
-            workspace.add_panel(panel.clone(), window, cx);
-            panel
-        });
-
-        // Open an initial draft, type into it, then press `+` to park it
-        // and create a fresh ephemeral. The fresh ephemeral is what we'll
-        // expect to refocus later.
-        panel.update_in(cx, |panel, window, cx| {
-            panel.selected_agent = Agent::Stub;
-            panel.activate_draft(true, AgentThreadSource::AgentPanel, window, cx);
-        });
-        cx.run_until_parked();
-        let parked_thread_id = crate::test_support::active_thread_id(&panel, cx);
-        crate::test_support::type_draft_prompt(&panel, "parked draft prompt", cx);
-        panel.update_in(cx, |panel, window, cx| {
-            panel.new_thread(&NewThread, window, cx);
-        });
-        cx.run_until_parked();
-
-        let ephemeral_thread_id = crate::test_support::active_thread_id(&panel, cx);
-        let ephemeral_entity_id = panel.read_with(cx, |panel, _cx| {
-            panel.draft_thread.as_ref().unwrap().entity_id()
-        });
-        assert_ne!(
-            ephemeral_thread_id, parked_thread_id,
-            "sanity: parking should have produced a fresh ephemeral draft"
-        );
-
-        // Activate the parked draft (simulates clicking it in the sidebar).
-        panel.update_in(cx, |panel, window, cx| {
-            panel.load_agent_thread(
-                Agent::Stub,
-                parked_thread_id,
-                None,
-                None,
-                true,
-                AgentThreadSource::Sidebar,
-                window,
-                cx,
-            );
-        });
-        cx.run_until_parked();
-        assert_eq!(
-            crate::test_support::active_thread_id(&panel, cx),
-            parked_thread_id,
-            "sanity: parked draft should be the active view after load_agent_thread"
-        );
-        // The parked draft has content, so it was NOT reclaimed as
-        // ephemeral. The previous ephemeral draft should still be in
-        // the draft_thread slot.
-        panel.read_with(cx, |panel, _cx| {
-            assert_eq!(
-                panel.draft_thread.as_ref().unwrap().entity_id(),
-                ephemeral_entity_id,
-                "ephemeral draft slot should still hold the fresh draft"
-            );
-        });
-
-        // Now press `+`. The ephemeral draft should become the active
-        // view since it matches the selected agent.
-        panel.update_in(cx, |panel, window, cx| {
-            panel.new_thread(&NewThread, window, cx);
-        });
-        cx.run_until_parked();
-
-        panel.read_with(cx, |panel, cx| {
-            assert_eq!(
-                panel.active_thread_id(cx),
-                Some(ephemeral_thread_id),
-                "`+` should have switched back to the existing ephemeral draft"
-            );
-            assert_eq!(
-                panel.draft_thread.as_ref().unwrap().entity_id(),
-                ephemeral_entity_id,
-                "`+` should not have replaced the ephemeral draft"
-            );
-            assert!(
-                panel.retained_threads.contains_key(&parked_thread_id),
-                "parked draft should remain in `retained_threads`"
-            );
-        });
     }
 
     /// When viewing a parked draft (agent A) and selecting a different
@@ -14875,6 +15024,18 @@ mod tests {
                 "empty destination draft should be rebound to the inherited agent"
             );
         });
+
+        cx.run_until_parked();
+        let listed_drafts = cx.update(|_, cx| {
+            ThreadMetadataStore::global(cx)
+                .read(cx)
+                .entries()
+                .filter(|thread| {
+                    thread.is_draft() && thread.references_folder_path(Path::new("/project_b"))
+                })
+                .count()
+        });
+        assert_eq!(listed_drafts, 1, "the replaced draft must not stay listed");
     }
 
     #[gpui::test]
@@ -15054,6 +15215,427 @@ mod tests {
         });
     }
 
+    #[gpui::test]
+    async fn test_workspace_tools_target_a_closed_sidebar_project_without_approval(
+        cx: &mut TestAppContext,
+    ) {
+        let (panel, fake_provider, mut cx) = open_draft(cx).await;
+        let review_model = fake_provider.update_model("review", |model| {
+            model.supports_thinking = true;
+            model.supported_effort_levels = [language_model::LanguageModelEffortLevel {
+                name: "High".into(),
+                value: "high".into(),
+                is_default: false,
+                supports_disabling_thinking: None,
+            }]
+            .into();
+        });
+        let workspace = panel.read_with(&cx, |panel, _| panel.workspace.upgrade().unwrap());
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            workspace.focus_panel::<AgentPanel>(window, cx);
+        });
+        cx.run_until_parked();
+        let (caller, root, tools, draft) = panel.read_with(&cx, |panel, cx| {
+            let caller = panel.active_conversation_view().unwrap().clone();
+            let caller = caller.read(cx);
+            (
+                caller.thread_id,
+                caller.root_thread(cx).unwrap(),
+                caller
+                    .as_native_thread(cx)
+                    .unwrap()
+                    .read(cx)
+                    .zed_workspace_tools
+                    .clone()
+                    .unwrap(),
+                caller.message_editor(cx).unwrap(),
+            )
+        });
+        draft.update_in(&mut cx, |draft, window, cx| {
+            draft.set_message(vec!["Keep this draft".into()], window, cx);
+            draft.focus_handle(cx).focus(window, cx);
+        });
+        let fs = cx.update(|_, cx| <dyn fs::Fs>::global(cx));
+        let fs = fs.as_fake();
+        fs.insert_tree("/other-project", json!({ ".git": {}, "review.txt": "" }))
+            .await;
+        let paths = PathList::new(&[Path::new("/other-project")]);
+        let key = workspace::ProjectGroupKey::new(None, paths.clone());
+        cx.update(|window, cx| {
+            window
+                .root::<MultiWorkspace>()
+                .flatten()
+                .unwrap()
+                .update(cx, |owner, cx| {
+                    owner.test_add_project_group(
+                        workspace::ProjectGroup {
+                            key,
+                            workspaces: Vec::new(),
+                            expanded: false,
+                        },
+                        cx,
+                    );
+                    assert!(owner.workspace_for_paths(&paths, None, cx).is_none());
+                });
+            assert!(draft.read(cx).focus_handle(cx).is_focused(window));
+        });
+
+        let foreground_window = cx.cx.add_empty_window();
+        let foreground_handle = foreground_window.update(|window, _| {
+            window.activate_window();
+            window.window_handle()
+        });
+        let call = |request, cx: &mut VisualTestContext| {
+            let tools = tools.clone();
+            cx.update(|_, cx| cx.spawn(async move |_| tools.call(request).await))
+        };
+        let projects = call(
+            acp_thread::ZedWorkspaceToolCall::ListProjects(Default::default()),
+            &mut cx,
+        )
+        .await
+        .unwrap();
+        let project = projects["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|project| project["name"] == "other-project")
+            .expect("closed projects must be discoverable");
+        let project_id = project["id"].as_str().unwrap();
+        let checkout = call(
+            acp_thread::ZedWorkspaceToolCall::CreateWorktree(acp_thread::CreateZedWorktree {
+                project_id: Some(project_id.into()),
+                worktree_name: Some("review".into()),
+                base_ref: None,
+            }),
+            &mut cx,
+        )
+        .await
+        .unwrap();
+        let checkout_path = checkout["paths"][0].as_str().unwrap();
+        assert!(
+            Path::new(checkout_path).ends_with("review/other-project"),
+            "{checkout}"
+        );
+        let closed_checkout_path = "/worktrees/discovered/project";
+        let stale_checkout_path = "/worktrees/removed/project";
+        for (path, branch) in [
+            (closed_checkout_path, "discovered"),
+            (stale_checkout_path, "removed"),
+        ] {
+            fs.add_linked_worktree_for_repo(
+                Path::new("/other-project/.git"),
+                true,
+                git::repository::Worktree {
+                    path: path.into(),
+                    ref_name: Some(format!("refs/heads/{branch}").into()),
+                    sha: "abc".into(),
+                    is_main: false,
+                    is_bare: false,
+                    is_prunable: false,
+                },
+            )
+            .await;
+        }
+        let listed = call(
+            acp_thread::ZedWorkspaceToolCall::ListWorktrees(acp_thread::ListZedWorktrees {
+                project_id: Some(project_id.into()),
+            }),
+            &mut cx,
+        )
+        .await
+        .unwrap();
+        let listed_checkout = |path: &str| {
+            listed["worktrees"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|row| row["paths"][0] == path)
+                .expect("the sidebar project lists the checkout")
+        };
+        assert_eq!(
+            listed_checkout(checkout_path)["worktree"],
+            checkout["worktree"]
+        );
+        let listed_checkout_path = listed_checkout(closed_checkout_path);
+        assert_eq!(listed_checkout_path["open"], false);
+        let stale_handle = listed_checkout(stale_checkout_path)["worktree"]
+            .as_str()
+            .unwrap();
+        fs.remove_dir(
+            Path::new(stale_checkout_path),
+            fs::RemoveOptions {
+                recursive: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut request = acp_thread::CreateZedThread {
+            title: "Background review".into(),
+            prompt: "Review this change".into(),
+            project_id: None,
+            agent: None,
+            model: Some("fake/review".into()),
+            reasoning_effort: Some("invalid".into()),
+            worktree: Some(listed_checkout_path["worktree"].as_str().unwrap().into()),
+            use_new_worktree: false,
+            worktree_name: None,
+            base_ref: None,
+        };
+        let stale = call(
+            acp_thread::ZedWorkspaceToolCall::CreateThread(acp_thread::CreateZedThread {
+                worktree: Some(stale_handle.into()),
+                ..request.clone()
+            }),
+            &mut cx,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            stale.to_string().contains("no longer available"),
+            "{stale:#}"
+        );
+        let invalid = call(
+            acp_thread::ZedWorkspaceToolCall::CreateThread(request.clone()),
+            &mut cx,
+        )
+        .await
+        .unwrap();
+        assert!(
+            invalid["error"]
+                .as_str()
+                .unwrap()
+                .contains("Reasoning effort \"invalid\" is unavailable"),
+            "{invalid}"
+        );
+        assert!(invalid.get("thread_id").is_none());
+        assert_eq!(fake_provider.completion_count(), 0);
+
+        request.reasoning_effort = Some("high".into());
+        let result = call(
+            acp_thread::ZedWorkspaceToolCall::CreateThread(request),
+            &mut cx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["status"], "accepted", "{result}");
+        assert_eq!(result["model"], "fake/review");
+        assert_eq!(result["reasoning_effort"], "high");
+        cx.run_until_parked();
+        let completions = fake_provider.pending_completions_for(&review_model);
+        assert_eq!(completions.len(), 1);
+        assert_eq!(completions[0].thinking_effort.as_deref(), Some("high"));
+        assert!(completions[0].thinking_allowed);
+        let child_id = result["thread_id"].as_str().unwrap();
+        cx.update(|window, cx| {
+            assert_eq!(cx.active_window(), Some(foreground_handle));
+            assert!(draft.read(cx).focus_handle(cx).is_focused(window));
+        });
+        panel.read_with(&cx, |panel, cx| {
+            assert_eq!(panel.active_thread_id(cx), Some(caller));
+            assert_eq!(draft.read(cx).text(cx), "Keep this draft");
+            assert!(root.read(cx).pending_permission_requests().next().is_none());
+        });
+        let target_panel = cx.update(|window, cx| {
+            let owner = window.root::<MultiWorkspace>().flatten().unwrap();
+            let checkout_paths = PathList::new(&[Path::new(closed_checkout_path)]);
+            owner
+                .read(cx)
+                .workspace_for_paths(&checkout_paths, None, cx)
+                .unwrap()
+                .read(cx)
+                .panel::<AgentPanel>(cx)
+                .unwrap()
+        });
+        let target_thread = target_panel.read_with(&cx, |panel, cx| {
+            let (id, child) = panel
+                .retained_threads
+                .iter()
+                .find(|(id, _)| id.to_key_string() == child_id)
+                .unwrap();
+            let metadata = ThreadMetadataStore::global(cx).read(cx);
+            assert_eq!(
+                metadata.entry(*id).unwrap().title().unwrap(),
+                "Background review"
+            );
+            let thread = child.read(cx).root_thread(cx).unwrap();
+            assert!(
+                thread
+                    .read(cx)
+                    .entries()
+                    .iter()
+                    .any(|entry| entry.user_message().is_some())
+            );
+            thread.downgrade()
+        });
+
+        let listed = call(
+            acp_thread::ZedWorkspaceToolCall::ListThreads(acp_thread::ListZedThreads {
+                project_id: Some(project_id.into()),
+                worktree: Some(listed_checkout_path["worktree"].as_str().unwrap().into()),
+                query: Some("background".into()),
+                ..Default::default()
+            }),
+            &mut cx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(listed["threads"][0]["thread_id"], child_id);
+        assert_eq!(listed["threads"][0]["loaded"], true);
+
+        let initial_turn = result["turn_id"].as_str().unwrap();
+        let status = |turn: &str, wait_ms| {
+            acp_thread::ZedWorkspaceToolCall::GetThreadStatus(acp_thread::GetZedThreadStatus {
+                thread_id: child_id.into(),
+                turn_id: Some(turn.into()),
+                wait_ms,
+            })
+        };
+        let send = || {
+            acp_thread::ZedWorkspaceToolCall::SendThreadMessage(acp_thread::SendZedThreadMessage {
+                thread_id: child_id.into(),
+                message: "Follow up".into(),
+            })
+        };
+
+        let interrupted_wait = call(status(initial_turn, Some(2000)), &mut cx);
+        cx.run_until_parked();
+        drop(interrupted_wait);
+        let timed = call(status(initial_turn, Some(10)), &mut cx);
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_millis(10));
+        assert_eq!(timed.await.unwrap()["timed_out"], true);
+
+        let waiting_for_input = call(status(initial_turn, Some(2000)), &mut cx);
+        cx.run_until_parked();
+        target_thread
+            .update(&mut cx, |thread, cx| {
+                thread.update_session_state(
+                    acp_v2::StateUpdate::RequiresAction(Default::default()),
+                    cx,
+                )
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            waiting_for_input.await.unwrap()["turn_status"],
+            "waiting_for_input"
+        );
+        target_thread
+            .update(&mut cx, |thread, cx| {
+                thread.update_session_state(acp_v2::StateUpdate::Running(Default::default()), cx)
+            })
+            .unwrap()
+            .unwrap();
+
+        let waiting = call(status(initial_turn, Some(2000)), &mut cx);
+        let busy = call(send(), &mut cx).await.unwrap_err();
+        assert!(busy.to_string().contains("busy"), "{busy:#}");
+        fake_provider.send_text(&review_model, &completions[0], "First reply");
+        fake_provider.end_stream(&review_model, &completions[0]);
+        let first = waiting.await.unwrap();
+        assert_eq!(first["reply"], "First reply", "{first}");
+        assert_eq!(first["turn_status"], "completed", "{first}");
+
+        let first_send = call(send(), &mut cx);
+        let second_send = call(send(), &mut cx);
+        let (first_send, second_send) = futures::join!(first_send, second_send);
+        let (follow_up, busy) = match (first_send, second_send) {
+            (Ok(submitted), Err(busy)) | (Err(busy), Ok(submitted)) => (submitted, busy),
+            other => panic!("one follow-up should start: {other:?}"),
+        };
+        assert!(busy.to_string().contains("busy"), "{busy}");
+        assert_eq!(follow_up["status"], "accepted", "{follow_up}");
+        let follow_up_turn = follow_up["turn_id"].as_str().unwrap();
+        assert_ne!(follow_up_turn, initial_turn);
+        let completions = fake_provider.pending_completions_for(&review_model);
+        assert_eq!(completions.len(), 1);
+        fake_provider.send_text(&review_model, &completions[0], "Second reply");
+        fake_provider.end_stream(&review_model, &completions[0]);
+        cx.run_until_parked();
+        let second = call(status(follow_up_turn, None), &mut cx).await.unwrap();
+        assert_eq!(second["reply"], "Second reply", "{second}");
+        assert_eq!(second["turn_status"], "completed", "{second}");
+        assert_eq!(
+            call(status(initial_turn, None), &mut cx).await.unwrap()["reply"],
+            "First reply",
+        );
+        target_panel.update(&mut cx, |panel, _| {
+            panel.remove_retained_thread(&child_id.parse().unwrap());
+        });
+        cx.run_until_parked();
+        let unloaded = call(status(follow_up_turn, None), &mut cx).await.unwrap();
+        assert_eq!(unloaded["status"], "unloaded", "{unloaded}");
+        assert_eq!(unloaded["reply"], "Second reply", "{unloaded}");
+        let resumed = call(send(), &mut cx).await.unwrap();
+        assert_eq!(resumed["status"], "accepted", "{resumed}");
+        let completions = fake_provider.pending_completions_for(&review_model);
+        assert_eq!(completions.len(), 1);
+        fake_provider.send_text(&review_model, &completions[0], "After resume");
+        fake_provider.end_stream(&review_model, &completions[0]);
+        let resumed_turn = resumed["turn_id"].as_str().unwrap();
+        let resumed = call(status(resumed_turn, Some(2000)), &mut cx)
+            .await
+            .unwrap();
+        assert_eq!(resumed["reply"], "After resume", "{resumed}");
+        cx.update(|window, cx| {
+            assert_eq!(cx.active_window(), Some(foreground_handle));
+            assert!(draft.read(cx).focus_handle(cx).is_focused(window));
+            assert_eq!(draft.read(cx).text(cx), "Keep this draft");
+        });
+    }
+
+    #[gpui::test]
+    async fn publishing_automation_releases_deferred_default_writes(cx: &mut TestAppContext) {
+        let (panel, _, mut cx) = open_draft(cx).await;
+        let prepared = panel
+            .update_in(&mut cx, |panel, window, cx| {
+                panel.prepare_thread(
+                    Agent::NativeAgent,
+                    PathList::new(&[Path::new("/project")]),
+                    Default::default(),
+                    AgentThreadSource::ThreadModal,
+                    window,
+                    cx,
+                )
+            })
+            .unwrap();
+        cx.run_until_parked();
+        let thread = prepared.read_with(&cx, |view, cx| view.as_native_thread(cx).unwrap());
+        let fs = thread.read_with(&cx, |thread, cx| thread.project().read(cx).fs().clone());
+        fs.create_dir(paths::settings_file().parent().unwrap())
+            .await
+            .unwrap();
+        fs.write(paths::settings_file(), b"{}").await.unwrap();
+        thread.update(&mut cx, |thread, cx| {
+            thread.set_profile(agent_settings::AgentProfileId("ask".into()), cx);
+            thread.save_default_profile(cx);
+        });
+        panel.update_in(&mut cx, |panel, window, cx| {
+            let (_, submission) = panel
+                .submit_automation(
+                    prepared,
+                    "Scheduled".into(),
+                    vec!["Review".into()],
+                    window,
+                    cx,
+                )
+                .unwrap();
+            submission.detach();
+        });
+        cx.run_until_parked();
+        assert_eq!(fs.load(paths::settings_file()).await.unwrap(), "{}");
+        thread.update(&mut cx, |thread, cx| {
+            thread.set_profile(agent_settings::AgentProfileId("write".into()), cx);
+            thread.save_default_profile(cx);
+        });
+        cx.run_until_parked();
+        let settings: serde_json::Value =
+            serde_json::from_str(&fs.load(paths::settings_file()).await.unwrap()).unwrap();
+        assert_eq!(settings["agent"]["default_profile"], "write");
+    }
+
     async fn open_draft(
         cx: &mut TestAppContext,
     ) -> (
@@ -15094,51 +15676,6 @@ mod tests {
         });
         cx.run_until_parked();
         (panel, fake_provider, cx)
-    }
-
-    #[gpui::test]
-    async fn test_local_title_edit_cancels_native_regeneration(cx: &mut TestAppContext) {
-        let (panel, provider, mut cx) = open_draft(cx).await;
-        let view = panel.read_with(&cx, |panel, cx| panel.active_thread_view(cx).unwrap());
-        let (thread_id, thread) = view.read_with(&cx, |view, cx| {
-            (view.root_thread_id, view.as_native_thread(cx).unwrap())
-        });
-        let model = provider.model("summary");
-        thread.update(&mut cx, |thread, cx| {
-            thread.set_summarization_model(Some(model.clone()), cx);
-        });
-        panel.update(&mut cx, |panel, cx| {
-            assert!(matches!(
-                panel.regenerate_thread_title(thread_id, cx),
-                ThreadTitleRegenerationResult::Started
-            ));
-        });
-        cx.run_until_parked();
-        let request = provider
-            .pending_completions_for(&model)
-            .pop()
-            .expect("title generation is in flight");
-
-        let store = cx.read(ThreadMetadataStore::global);
-        store.update(&mut cx, |store, cx| {
-            store.set_title_override(thread_id, "Manual title".into(), cx);
-        });
-        cx.run_until_parked();
-        assert!(provider.is_stream_closed(&model, &request));
-        view.update_in(&mut cx, |view, window, cx| {
-            view.sync_renamed_title("Manual title".into(), window, cx);
-        });
-        cx.run_until_parked();
-        assert_eq!(
-            thread.read_with(&cx, |thread, _| thread.title()).as_deref(),
-            Some("Manual title")
-        );
-        store.read_with(&cx, |store, _| {
-            assert_eq!(
-                store.entry(thread_id).unwrap().display_title(),
-                "Manual title"
-            );
-        });
     }
 
     fn active_thread_options(
@@ -15220,28 +15757,47 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_new_thread_resets_empty_thread_only_draft_in_place(cx: &mut TestAppContext) {
+    async fn test_new_thread_keeps_empty_thread_only_draft_and_uses_defaults(
+        cx: &mut TestAppContext,
+    ) {
         let (panel, fake_provider, mut cx) = open_draft(cx).await;
         let cx = &mut cx;
 
         let (thread_id, session_id, _) = active_draft_state(&panel, cx);
         let defaults = active_thread_options(&panel, cx);
-        change_active_thread_options(&panel, &fake_provider, cx);
-        assert_ne!(active_thread_options(&panel, cx), defaults);
         mark_active_thread_thread_only(&panel, cx);
+        change_active_thread_options(&panel, &fake_provider, cx);
+        let draft_options = active_thread_options(&panel, cx);
+        assert_ne!(draft_options, defaults);
 
         cx.dispatch_action(NewThread);
         cx.run_until_parked();
 
         let (new_thread_id, new_session_id, thread_only) = active_draft_state(&panel, cx);
-        assert_eq!(new_thread_id, thread_id);
-        assert_eq!(new_session_id, session_id);
+        assert_ne!(new_thread_id, thread_id);
+        assert_ne!(new_session_id, session_id);
         assert!(!thread_only);
         assert_eq!(active_thread_options(&panel, cx), defaults);
+
+        panel.read_with(cx, |panel, cx| {
+            let parked = panel.retained_threads.get(&thread_id).unwrap().read(cx);
+            let thread = parked.as_native_thread(cx).unwrap().read(cx);
+            assert!(thread.is_thread_only());
+            assert_eq!(thread.profile(), &draft_options.0);
+            assert_eq!(
+                thread.model().map(|model| model.id().0.to_string()),
+                draft_options.1
+            );
+            assert_eq!(thread.thinking_effort(), draft_options.2.as_ref());
+            assert_eq!(
+                parked.root_thread(cx).unwrap().read(cx).session_id(),
+                &session_id
+            );
+        });
     }
 
     #[gpui::test]
-    async fn test_new_thread_from_parked_draft_resets_empty_thread_only_draft(
+    async fn test_new_thread_from_parked_draft_keeps_empty_thread_only_draft(
         cx: &mut TestAppContext,
     ) {
         let (panel, fake_provider, mut cx) = open_draft(cx).await;
@@ -15255,8 +15811,8 @@ mod tests {
         let (empty_thread_id, _, _) = active_draft_state(&panel, cx);
         assert_ne!(empty_thread_id, parked_thread_id);
         let defaults = active_thread_options(&panel, cx);
-        change_active_thread_options(&panel, &fake_provider, cx);
         mark_active_thread_thread_only(&panel, cx);
+        change_active_thread_options(&panel, &fake_provider, cx);
 
         panel.update_in(cx, |panel, window, cx| {
             panel.load_agent_thread(
@@ -15280,9 +15836,24 @@ mod tests {
         cx.run_until_parked();
 
         let (thread_id, _, thread_only) = active_draft_state(&panel, cx);
-        assert_eq!(thread_id, empty_thread_id);
+        assert_ne!(thread_id, empty_thread_id);
+        assert_ne!(thread_id, parked_thread_id);
         assert!(!thread_only);
         assert_eq!(active_thread_options(&panel, cx), defaults);
+        panel.read_with(cx, |panel, cx| {
+            let empty_draft = panel
+                .retained_threads
+                .get(&empty_thread_id)
+                .unwrap()
+                .read(cx);
+            assert!(
+                empty_draft
+                    .as_native_thread(cx)
+                    .unwrap()
+                    .read(cx)
+                    .is_thread_only()
+            );
+        });
     }
 
     #[gpui::test]
@@ -15316,5 +15887,300 @@ mod tests {
                 &session_id
             );
         });
+    }
+
+    fn workspace_tools_for_draft(
+        panel: &Entity<AgentPanel>,
+        cx: &mut VisualTestContext,
+    ) -> (Entity<Workspace>, acp_thread::ZedWorkspaceTools) {
+        let workspace = panel.read_with(cx, |panel, _| panel.workspace.upgrade().unwrap());
+        workspace.update_in(cx, |workspace, window, cx| {
+            workspace.focus_panel::<AgentPanel>(window, cx);
+        });
+        cx.run_until_parked();
+        let tools = panel.read_with(cx, |panel, cx| {
+            panel
+                .active_conversation_view()
+                .unwrap()
+                .read(cx)
+                .as_native_thread(cx)
+                .unwrap()
+                .read(cx)
+                .zed_workspace_tools
+                .clone()
+                .unwrap()
+        });
+        (workspace, tools)
+    }
+
+    fn call_workspace_tool(
+        tools: &acp_thread::ZedWorkspaceTools,
+        request: acp_thread::ZedWorkspaceToolCall,
+        cx: &mut VisualTestContext,
+    ) -> Task<Result<serde_json::Value>> {
+        let tools = tools.clone();
+        cx.update(|_, cx| cx.spawn(async move |_| tools.call(request).await))
+    }
+
+    #[gpui::test]
+    async fn test_workspace_tools_reuse_a_worktree_created_from_a_repository_subfolder(
+        cx: &mut TestAppContext,
+    ) {
+        assert_workspace_tools_reuse_a_worktree_from_a_subfolder(cx, &[]).await;
+    }
+
+    #[gpui::test]
+    async fn test_workspace_tools_reuse_a_subfolder_worktree_with_a_non_git_folder(
+        cx: &mut TestAppContext,
+    ) {
+        assert_workspace_tools_reuse_a_worktree_from_a_subfolder(cx, &["/notes"]).await;
+    }
+
+    async fn assert_workspace_tools_reuse_a_worktree_from_a_subfolder(
+        cx: &mut TestAppContext,
+        other_folders: &[&str],
+    ) {
+        let (panel, _, mut cx) = open_draft(cx).await;
+        let (_, tools) = workspace_tools_for_draft(&panel, &mut cx);
+        let fs = cx.update(|_, cx| <dyn fs::Fs>::global(cx));
+        fs.as_fake()
+            .insert_tree(
+                "/repository",
+                json!({ ".git": {}, "packages": { "app": { "main.rs": "" } } }),
+            )
+            .await;
+        for folder in other_folders {
+            fs.as_fake().insert_tree(folder, json!({})).await;
+        }
+        let folders = ["/repository/packages/app"]
+            .into_iter()
+            .chain(other_folders.iter().copied())
+            .collect::<Vec<_>>();
+        let paths = PathList::new(&folders);
+        let project_paths = json!(folders);
+        cx.update(|window, cx| {
+            window
+                .root::<MultiWorkspace>()
+                .flatten()
+                .unwrap()
+                .update(cx, |owner, cx| {
+                    owner.test_add_project_group(
+                        workspace::ProjectGroup {
+                            key: workspace::ProjectGroupKey::new(None, paths.clone()),
+                            workspaces: Vec::new(),
+                            expanded: false,
+                        },
+                        cx,
+                    );
+                });
+        });
+        let projects = call_workspace_tool(
+            &tools,
+            acp_thread::ZedWorkspaceToolCall::ListProjects(Default::default()),
+            &mut cx,
+        )
+        .await
+        .unwrap();
+        let project_id = projects["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|project| project["paths"] == project_paths)
+            .unwrap()["id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        let checkout = call_workspace_tool(
+            &tools,
+            acp_thread::ZedWorkspaceToolCall::CreateWorktree(acp_thread::CreateZedWorktree {
+                project_id: Some(project_id.clone()),
+                worktree_name: Some("from-subfolder".into()),
+                base_ref: None,
+            }),
+            &mut cx,
+        )
+        .await
+        .unwrap();
+        let handle = checkout["worktree"].as_str().unwrap().to_owned();
+        let expected_paths = other_folders
+            .iter()
+            .map(|path| json!(path))
+            .chain(checkout["paths"].as_array().unwrap().iter().cloned())
+            .collect::<Vec<_>>();
+        let listed = call_workspace_tool(
+            &tools,
+            acp_thread::ZedWorkspaceToolCall::ListWorktrees(acp_thread::ListZedWorktrees {
+                project_id: Some(project_id),
+            }),
+            &mut cx,
+        )
+        .await
+        .unwrap();
+        let worktrees = listed["worktrees"].as_array().unwrap();
+        let main = &worktrees[0];
+        assert_eq!(main["is_main"], true, "{listed}");
+        assert_eq!(main["paths"], project_paths, "{listed}");
+        assert_eq!(main["repositories"][0]["path"], "/repository", "{listed}");
+        let linked = worktrees
+            .iter()
+            .find(|row| row["worktree"] == handle)
+            .unwrap_or_else(|| panic!("Missing checkout {handle} in {listed}"));
+        assert_eq!(linked["paths"], json!(expected_paths), "{listed}");
+        assert_eq!(linked["open"], true, "{listed}");
+
+        let result = call_workspace_tool(
+            &tools,
+            acp_thread::ZedWorkspaceToolCall::CreateThread(acp_thread::CreateZedThread {
+                title: "Review the package".into(),
+                prompt: "Review the change".into(),
+                project_id: None,
+                agent: None,
+                model: None,
+                reasoning_effort: None,
+                worktree: Some(handle.clone()),
+                use_new_worktree: false,
+                worktree_name: None,
+                base_ref: None,
+            }),
+            &mut cx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(result["status"], "accepted", "{result}");
+        assert_eq!(result["paths"], checkout["paths"]);
+
+        let listed = call_workspace_tool(
+            &tools,
+            acp_thread::ZedWorkspaceToolCall::ListThreads(acp_thread::ListZedThreads {
+                worktree: Some(handle),
+                ..Default::default()
+            }),
+            &mut cx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            listed["threads"][0]["thread_id"], result["thread_id"],
+            "{listed}"
+        );
+        assert_eq!(listed["threads"][0]["paths"], json!(expected_paths));
+        assert_eq!(listed["threads"][0]["loaded"], true, "{listed}");
+        let status = call_workspace_tool(
+            &tools,
+            acp_thread::ZedWorkspaceToolCall::GetThreadStatus(acp_thread::GetZedThreadStatus {
+                thread_id: result["thread_id"].as_str().unwrap().into(),
+                turn_id: Some(result["turn_id"].as_str().unwrap().into()),
+                wait_ms: None,
+            }),
+            &mut cx,
+        )
+        .await
+        .unwrap();
+        assert_eq!(status["turn_id"], result["turn_id"], "{status}");
+    }
+
+    #[gpui::test]
+    async fn test_cancelled_workspace_tool_call_keeps_loading_panels(cx: &mut TestAppContext) {
+        let (panel, _, mut cx) = open_draft(cx).await;
+        let (workspace, tools) = workspace_tools_for_draft(&panel, &mut cx);
+        let panels_loaded = Rc::new(Cell::new(false));
+        workspace.update_in(&mut cx, |workspace, window, cx| {
+            let panels_loaded = panels_loaded.clone();
+            workspace.set_panels_task(cx.spawn_in(window, async move |_, cx| {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                panels_loaded.set(true);
+                anyhow::Ok(())
+            }));
+        });
+        let call = call_workspace_tool(
+            &tools,
+            acp_thread::ZedWorkspaceToolCall::CreateThread(acp_thread::CreateZedThread {
+                title: "Child".into(),
+                prompt: "Hello".into(),
+                project_id: None,
+                agent: None,
+                model: None,
+                reasoning_effort: None,
+                worktree: None,
+                use_new_worktree: false,
+                worktree_name: None,
+                base_ref: None,
+            }),
+            &mut cx,
+        );
+        cx.run_until_parked();
+        assert!(
+            workspace
+                .update(&mut cx, |workspace, _| workspace.take_panels_task())
+                .is_none()
+        );
+        drop(call);
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(2));
+        cx.run_until_parked();
+        assert!(panels_loaded.get());
+    }
+
+    #[gpui::test]
+    async fn test_send_thread_message_retries_a_failed_resume(cx: &mut TestAppContext) {
+        let (panel, _, mut cx) = open_draft(cx).await;
+        let (_, tools) = workspace_tools_for_draft(&panel, &mut cx);
+        let connection = StubAgentConnection::new().with_supports_load_session(true);
+        connection.set_next_load_error(anyhow!("The agent crashed"));
+        let thread_id = ThreadId::new();
+        cx.update(|_, cx| {
+            let connection_store = panel.read(cx).connection_store.clone();
+            connection_store.update(cx, |store, cx| {
+                store.request_connection(
+                    Agent::Stub,
+                    Rc::new(StubAgentServer::new(connection.clone())),
+                    cx,
+                );
+            });
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                store.save(
+                    crate::thread_metadata_store::ThreadMetadata {
+                        thread_id,
+                        session_id: Some(acp_v2::SessionId::new("stub-session")),
+                        agent_id: Agent::Stub.id(),
+                        title: Some("Stub thread".into()),
+                        title_override: None,
+                        updated_at: Utc::now(),
+                        created_at: None,
+                        interacted_at: None,
+                        worktree_paths: WorktreePaths::from_folder_paths(&PathList::new(&[
+                            Path::new("/project"),
+                        ])),
+                        remote_connection: None,
+                        archived: false,
+                    },
+                    cx,
+                );
+            });
+        });
+        let send = || {
+            acp_thread::ZedWorkspaceToolCall::SendThreadMessage(acp_thread::SendZedThreadMessage {
+                thread_id: thread_id.to_key_string(),
+                message: "Follow up".into(),
+            })
+        };
+
+        let failed = call_workspace_tool(&tools, send(), &mut cx)
+            .await
+            .unwrap_err();
+        assert!(
+            failed.to_string().contains("could not resume"),
+            "{failed:#}"
+        );
+
+        // The stub replays no history, and an empty loaded thread is saved as a draft.
+        cx.update(|_, cx| {
+            cx.observe_new(|thread: &mut acp_thread::AcpThread, _, cx| {
+                thread.push_user_content_block(None, "Earlier prompt".into(), cx);
+            })
+            .detach();
+        });
+        let retried = call_workspace_tool(&tools, send(), &mut cx).await.unwrap();
+        assert_eq!(retried["status"], "submitted", "{retried}");
     }
 }

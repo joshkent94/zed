@@ -3766,22 +3766,24 @@ impl BackgroundScannerState {
     }
 }
 
-/// Watches the directories inside a git directory that git writes ref updates to.
+/// Watches the Git directories whose entries change when refs or worktrees change.
 ///
 /// On Linux and FreeBSD the native file watcher is non-recursive, so a watch on the git
 /// directory itself does not report changes to files nested below it, such as the loose
 /// refs that git updates on commit, fetch, and branch operations. Watch the `refs` tree
 /// (its directories are watched individually because branch names may contain slashes)
-/// and, for repositories using the reftable backend, the `reftable` directory. On
+/// and the immediate children of `reftable` and `worktrees` when present. On
 /// platforms with recursive watchers these calls are deduplicated against the existing
 /// recursive registration, making them effectively free.
 async fn watch_git_dir_subdirectories(git_dir_abs_path: &Path, fs: &dyn Fs, watcher: &dyn Watcher) {
-    let reftable_dir_abs_path = git_dir_abs_path.join(REFTABLE_DIR);
-    if fs.is_dir(&reftable_dir_abs_path).await {
-        watcher
-            .add(&reftable_dir_abs_path)
-            .context("failed to add reftable directory to watcher")
-            .log_err();
+    for name in [REFTABLE_DIR, "worktrees"] {
+        let path = git_dir_abs_path.join(name);
+        if fs.is_dir(&path).await {
+            watcher
+                .add(&path)
+                .with_context(|| format!("failed to watch Git directory {}", path.display()))
+                .log_err();
+        }
     }
 
     watch_dir_tree(git_dir_abs_path.join(REFS_DIR), fs, watcher).await;
@@ -5118,6 +5120,13 @@ impl BackgroundScanner {
                             "detected update within git repo at {dot_git_abs_path:?}: {abs_path:?}"
                         );
                         dot_git_abs_paths.push(dot_git_abs_path);
+                    }
+
+                    // Git creates this directory for the first linked worktree and removes it after the last.
+                    if path_in_git_dir == Path::new("worktrees")
+                        && self.fs.is_dir(abs_path.as_path()).await
+                    {
+                        self.watcher.add(abs_path.as_path()).log_err();
                     }
 
                     // New directories can appear under the `refs` tree at any time, e.g. when a

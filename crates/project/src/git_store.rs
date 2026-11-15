@@ -929,6 +929,57 @@ pub struct LocalRepositoryState {
     pub environment: Arc<HashMap<String, String>>,
 }
 
+pub async fn lookup_worktree_pull_request<S: std::hash::BuildHasher>(
+    path: &Path,
+    environment: &std::collections::HashMap<String, String, S>,
+) -> anyhow::Result<proto::GetWorktreePullRequestResponse> {
+    let search_path = environment
+        .get("PATH")
+        .map(std::ffi::OsString::from)
+        .or_else(|| std::env::var_os("PATH"));
+    let unavailable = proto::GetWorktreePullRequestResponse {
+        gh_unavailable: true,
+        ..Default::default()
+    };
+    let Some(search_path) = search_path else {
+        return Ok(unavailable);
+    };
+    // Relative PATH entries belong to the worktree, even when the server started elsewhere.
+    let directories = std::env::split_paths(&search_path)
+        .filter(|entry| !cfg!(windows) || !entry.as_os_str().is_empty())
+        .map(|entry| path.join(entry));
+    let search_path = std::env::join_paths(directories)?;
+    let Ok(binary) = which::which_in("gh", Some(search_path), path) else {
+        return Ok(unavailable);
+    };
+    // Let gh infer the branch from the checkout so it also finds PRs opened from forks.
+    let output = util::command::new_command(binary)
+        .args(["pr", "view", "--json", "state,isDraft,url"])
+        .current_dir(path)
+        .envs(environment)
+        .env("GH_PROMPT_DISABLED", "1")
+        .kill_on_drop(true)
+        .output()
+        .await?;
+    if output.status.success() {
+        return Ok(proto::GetWorktreePullRequestResponse {
+            pull_request_json: Some(output.stdout),
+            ..Default::default()
+        });
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if stderr.contains("no pull requests found") {
+        return Ok(Default::default());
+    }
+    if output.status.code() == Some(4)
+        || stderr.contains("gh auth login")
+        || stderr.contains("HTTP 401:")
+    {
+        return Ok(unavailable);
+    }
+    anyhow::bail!("gh pr view failed: {}", stderr.trim())
+}
+
 impl LocalRepositoryState {
     async fn new(
         work_directory_abs_path: Arc<Path>,
@@ -9839,12 +9890,14 @@ impl Repository {
 
     pub fn remove_worktree(&mut self, path: PathBuf, force: bool) -> oneshot::Receiver<Result<()>> {
         let id = self.id;
+        let this = self.this.clone();
         let repository_anchor_path: Arc<Path> = self.linked_worktree_anchor_path().into();
+        let common_dir = self.snapshot.common_dir_abs_path.clone();
         self.send_job(
             "remove_worktree",
             Some(format!("git worktree remove: {}", path.display()).into()),
-            move |repo, cx| async move {
-                match repo {
+            move |repo, mut cx| async move {
+                let removed: Result<()> = match repo {
                     RepositoryState::Local(LocalRepositoryState { backend, fs, .. }) => {
                         // When forcing, delete the worktree directory ourselves before
                         // invoking git. `git worktree remove` can remove the admin
@@ -9866,17 +9919,48 @@ impl Repository {
                         // `git worktree remove` must see the dirty working tree to
                         // refuse the operation.
                         if force {
-                            fs.remove_dir(
-                                &path,
-                                RemoveOptions {
-                                    recursive: true,
-                                    ignore_if_not_exists: true,
-                                },
-                            )
-                            .await
-                            .with_context(|| {
-                                format!("failed to delete worktree directory '{}'", path.display())
-                            })?;
+                            // The checkout can disappear (or its path be reused) while confirmation is open.
+                            anyhow::ensure!(
+                                backend
+                                    .worktrees()
+                                    .await?
+                                    .iter()
+                                    .any(|entry| entry.path == path
+                                        && !entry.is_main
+                                        && !entry.is_bare),
+                                "The path is no longer a linked worktree: {}",
+                                path.display()
+                            );
+                            if let Some(metadata) = fs.metadata(&path).await? {
+                                // Git can still list a checkout after its directory has been replaced.
+                                anyhow::ensure!(
+                                    metadata.is_dir && !metadata.is_symlink,
+                                    "The path is no longer a linked worktree: {}",
+                                    path.display()
+                                );
+                                verify_worktree_git_link(fs.as_ref(), &path, &common_dir)
+                                    .await
+                                    .with_context(|| {
+                                        format!(
+                                            "The path is no longer a linked worktree: {}",
+                                            path.display()
+                                        )
+                                    })?;
+                                fs.remove_dir(
+                                    &path,
+                                    RemoveOptions {
+                                        recursive: true,
+                                        ignore_if_not_exists: true,
+                                    },
+                                )
+                                .await
+                                .with_context(|| {
+                                    format!(
+                                        "failed to delete worktree directory '{}'",
+                                        path.display()
+                                    )
+                                })?;
+                            }
                         }
 
                         backend.remove_worktree(path.clone(), force).await?;
@@ -9914,9 +9998,31 @@ impl Repository {
 
                         Ok(())
                     }
-                }
+                };
+                removed?;
+
+                this.update(&mut cx, |this, cx| this.forget_linked_worktree(&path, cx))
+                    .log_err();
+                Ok(())
             },
         )
+    }
+
+    /// Drops a removed linked worktree from the snapshot. The scan that refreshes the
+    /// snapshot is triggered by a file watcher and runs later, so the removed worktree
+    /// would otherwise still be listed.
+    pub fn forget_linked_worktree(&mut self, path: &Path, cx: &mut Context<Self>) {
+        let linked_worktrees: Arc<[GitWorktree]> = self
+            .snapshot
+            .linked_worktrees
+            .iter()
+            .filter(|worktree| worktree.path != path)
+            .cloned()
+            .collect();
+        if linked_worktrees.len() != self.snapshot.linked_worktrees.len() {
+            self.snapshot.linked_worktrees = linked_worktrees;
+            cx.emit(RepositoryEvent::GitWorktreeListChanged);
+        }
     }
 
     pub fn rename_worktree(
@@ -10963,6 +11069,35 @@ pub async fn resolve_git_worktree_to_main_repo(fs: &dyn Fs, path: &Path) -> Opti
     Some(repo_identity_path(&common_dir, PathStyle::local()).to_path_buf())
 }
 
+async fn verify_worktree_git_link(fs: &dyn Fs, path: &Path, common_dir: &Path) -> Result<()> {
+    let dot_git = path.join(".git");
+    let metadata = fs.metadata(&dot_git).await?.context("Missing .git file")?;
+    anyhow::ensure!(
+        !metadata.is_dir && !metadata.is_symlink && !metadata.is_fifo,
+        "Expected a linked worktree .git file"
+    );
+    let git_file = fs.load(&dot_git).await?;
+    let git_dir = git_file
+        .strip_prefix("gitdir:")
+        .context("Missing gitdir pointer")?;
+    let git_dir = fs.canonicalize(&path.join(git_dir.trim())).await?;
+    let worktrees_dir = fs.canonicalize(common_dir).await?.join("worktrees");
+    anyhow::ensure!(
+        git_dir.parent() == Some(worktrees_dir.as_path()),
+        "Git directory belongs to a different repository"
+    );
+
+    let back_reference = fs.load(&git_dir.join("gitdir")).await?;
+    let registered_dot_git = fs
+        .canonicalize(&git_dir.join(back_reference.trim()))
+        .await?;
+    anyhow::ensure!(
+        registered_dot_git == fs.canonicalize(&dot_git).await?,
+        "Git directory belongs to a different checkout"
+    );
+    Ok(())
+}
+
 /// Validates that the resolved worktree directory is acceptable:
 /// - The setting must not be an absolute path.
 /// - The resolved path must be either a subdirectory of the working
@@ -11759,7 +11894,64 @@ fn branch_to_proto(branch: &git::repository::Branch) -> proto::Branch {
     }
 }
 
-fn worktree_to_proto(worktree: &git::repository::Worktree) -> proto::Worktree {
+pub async fn list_project_worktrees(
+    fs: &dyn Fs,
+    root: &Path,
+    include_ancestors: bool,
+) -> Result<Vec<GitWorktree>> {
+    anyhow::ensure!(
+        fs.metadata(root).await?.is_some(),
+        "repository root is unavailable: {}",
+        root.display()
+    );
+    let ancestors = root
+        .ancestors()
+        .take_while(|folder| include_ancestors || *folder == root);
+    for folder in ancestors {
+        let dot_git = folder.join(".git");
+        let git_dir = if fs.metadata(&dot_git).await?.is_some() {
+            dot_git
+        } else if folder == root
+            && fs.metadata(&root.join("HEAD")).await?.is_some()
+            && fs.is_dir(&root.join("objects")).await
+        {
+            root.to_owned()
+        } else {
+            continue;
+        };
+        let git = which::which("git").ok();
+        let repository = fs.open_repo(&git_dir, git.as_deref())?;
+        return Ok(repository
+            .worktrees()
+            .await?
+            .into_iter()
+            .filter(|worktree| !worktree.is_prunable)
+            .collect());
+    }
+    Ok(Vec::new())
+}
+
+pub async fn list_remote_project_worktrees(
+    client: &Entity<remote::RemoteClient>,
+    root: &Path,
+    cx: &mut AsyncApp,
+) -> Result<Vec<GitWorktree>> {
+    use gpui::FutureExt as _;
+
+    let request = client.read_with(cx, |client, _| {
+        client.proto_client().request(proto::ListProjectWorktrees {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            root: root.to_string_lossy().into_owned(),
+            include_ancestors: true,
+        })
+    });
+    let response = request
+        .with_timeout(std::time::Duration::from_secs(15), cx.background_executor())
+        .await??;
+    Ok(response.worktrees.iter().map(proto_to_worktree).collect())
+}
+
+pub fn worktree_to_proto(worktree: &git::repository::Worktree) -> proto::Worktree {
     proto::Worktree {
         path: worktree.path.to_string_lossy().to_string(),
         ref_name: worktree
@@ -11770,10 +11962,11 @@ fn worktree_to_proto(worktree: &git::repository::Worktree) -> proto::Worktree {
         sha: worktree.sha.to_string(),
         is_main: worktree.is_main,
         is_bare: worktree.is_bare,
+        is_prunable: worktree.is_prunable,
     }
 }
 
-fn proto_to_worktree(proto: &proto::Worktree) -> git::repository::Worktree {
+pub fn proto_to_worktree(proto: &proto::Worktree) -> git::repository::Worktree {
     git::repository::Worktree {
         path: PathBuf::from(proto.path.clone()),
         ref_name: if proto.ref_name.is_empty() {
@@ -11784,6 +11977,7 @@ fn proto_to_worktree(proto: &proto::Worktree) -> git::repository::Worktree {
         sha: proto.sha.clone().into(),
         is_main: proto.is_main,
         is_bare: proto.is_bare,
+        is_prunable: proto.is_prunable,
     }
 }
 
@@ -14324,7 +14518,7 @@ async fn compute_snapshot(
 
     let linked_worktrees: Arc<[GitWorktree]> = all_worktrees
         .into_iter()
-        .filter(|wt| wt.path != *work_directory_abs_path)
+        .filter(|wt| wt.path != *work_directory_abs_path && !wt.is_prunable)
         .collect();
 
     let mut remote_urls = backend.remote_urls().await;

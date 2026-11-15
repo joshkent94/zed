@@ -4638,7 +4638,18 @@ impl Render for Pane {
                                         }
                                     },
                                 ));
-                            if has_worktrees || !self.should_display_welcome_page {
+                            if has_worktrees
+                                || !self.should_display_welcome_page
+                                || self.workspace.upgrade().is_some_and(|workspace| {
+                                    workspace
+                                        .read(cx)
+                                        .all_docks()
+                                        .iter()
+                                        .filter_map(|dock| dock.read(cx).visible_panel())
+                                        .any(|panel| panel.suppresses_welcome_page(cx))
+                                })
+                            {
+                                self.welcome_page = None;
                                 placeholder
                             } else {
                                 if self.welcome_page.is_none() {

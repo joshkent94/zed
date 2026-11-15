@@ -1,11 +1,12 @@
 use crate::{
     ApplyCodeActionTool, AskUserTool, CodeActionStore, ContextServerRegistry, CopyPathTool,
-    CreateDirectoryTool, CreateThreadTool, DbLanguageModel, DbThread, DeletePathTool,
-    DiagnosticsTool, EditFileTool, FetchTool, FindPathTool, FindReferencesTool, GetCodeActionsTool,
-    GoToDefinitionTool, GrepTool, ListAgentsAndModelsTool, ListDirectoryTool, MovePathTool,
-    ProjectSnapshot, ReadFileTool, RenameTool, SandboxedTerminalTool, SpawnAgentTool,
-    SystemPromptTemplate, Template, Templates, TerminalTool, ToolPermissionDecision, WebSearchTool,
-    WriteFileTool, decide_permission_from_settings,
+    CreateDirectoryTool, CreateThreadTool, CreateWorktreeTool, DbLanguageModel, DbThread,
+    DeletePathTool, DiagnosticsTool, EditFileTool, FetchTool, FindPathTool, FindReferencesTool,
+    GetCodeActionsTool, GetThreadStatusTool, GoToDefinitionTool, GrepTool, ListAgentsAndModelsTool,
+    ListDirectoryTool, ListProjectsTool, ListThreadsTool, ListWorktreesTool, MovePathTool,
+    ProjectSnapshot, ReadFileTool, RenameTool, SandboxedTerminalTool, SendThreadMessageTool,
+    SpawnAgentTool, SystemPromptTemplate, Template, Templates, TerminalTool,
+    ToolPermissionDecision, WebSearchTool, WriteFileTool, decide_permission_from_settings,
 };
 use acp_thread::{AgentModelId, ClientUserMessageId, MentionUri, ProcessOutput};
 use action_log::ActionLog;
@@ -818,67 +819,13 @@ pub trait ThreadEnvironment {
         ))
     }
 
-    /// Creates an independent sibling thread visible in the agent sidebar.
-    /// Unlike subagents, sibling threads are first-class threads that persist
-    /// and run in parallel without reporting results back to the parent.
-    fn create_sibling_thread(
-        &self,
-        request: SiblingThreadRequest,
-        cx: &mut AsyncApp,
-    ) -> Task<Result<SiblingThreadInfo>> {
-        let _ = request;
-        let _ = cx;
-        Task::ready(Err(anyhow::anyhow!(
-            "Creating sibling threads is not supported in this environment"
-        )))
-    }
-
-    /// Lists the agents and models available for use with `create_sibling_thread`.
+    /// Lists the agents and models available for use with `create_thread`.
     fn list_available_agents(&self, cx: &mut App) -> Result<AvailableAgents> {
         let _ = cx;
         Err(anyhow::anyhow!(
             "Listing available agents is not supported in this environment"
         ))
     }
-}
-
-/// A request to create a new sibling thread.
-#[derive(Debug, Clone)]
-pub struct SiblingThreadRequest {
-    /// A short title for the new thread, shown in the sidebar.
-    pub title: SharedString,
-    /// The initial prompt to send to the new thread.
-    pub prompt: String,
-    /// Optional agent ID to use. Defaults to the native Zed agent.
-    pub agent_id: Option<String>,
-    /// Optional model override, as `provider/model-id`.
-    /// Defaults to the user's configured default model for the agent.
-    pub model: Option<String>,
-    /// Whether to create the thread in a new git worktree workspace.
-    pub use_new_worktree: bool,
-    /// Optional worktree directory name. When `None`, the UI generates a
-    /// random non-colliding name (matching the manual "Create worktree"
-    /// flow). Only relevant when `use_new_worktree` is true.
-    pub worktree_name: Option<String>,
-    /// Git ref (branch, tag, or commit) to base the new worktree on.
-    /// Only relevant when `use_new_worktree` is true.
-    pub base_ref: Option<String>,
-}
-
-/// Information returned when a sibling thread is successfully created.
-#[derive(Debug, Clone)]
-pub struct SiblingThreadInfo {
-    /// The title assigned to the thread.
-    pub title: SharedString,
-    /// The agent ID used for the thread.
-    pub agent_id: String,
-    /// The model ID used for the thread, if known.
-    pub model: Option<String>,
-    /// An optional, non-fatal heads-up about the created thread that the
-    /// caller should relay or take into account (e.g., the project had an
-    /// unusual worktree layout that affected how the new worktree was set
-    /// up). Empty when nothing noteworthy happened.
-    pub warning: Option<String>,
 }
 
 /// A list of agents and, for each, the models available for use.
@@ -898,6 +845,13 @@ pub struct AvailableAgent {
     /// Models available for this agent. May be empty if models are not
     /// enumerated up front (e.g., external agents that choose their own).
     pub models: Vec<AvailableModel>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub models_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cleanup_error: Option<String>,
+    /// Choices for the agent's configured model when it offers no model selector.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reasoning_efforts: Vec<AvailableReasoningEffort>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -909,6 +863,17 @@ pub struct AvailableModel {
     pub name: SharedString,
     /// Whether this is the default model for the agent.
     pub is_default: bool,
+    #[serde(default)]
+    pub reasoning_efforts: Vec<AvailableReasoningEffort>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning_error: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AvailableReasoningEffort {
+    /// Identifier accepted by the reasoning_effort argument to create_thread.
+    pub id: String,
+    pub name: SharedString,
 }
 
 #[derive(Debug)]
@@ -1325,6 +1290,27 @@ pub(crate) struct StreamingSaveKey {
     sandbox_grants: crate::db::DbSandboxGrants,
 }
 
+/// Model preference writes made in the New Thread modal become permanent on Create.
+#[derive(Clone, Default)]
+pub struct PendingModelDefaults(Rc<RefCell<Vec<Box<dyn FnOnce(&mut App)>>>>);
+
+impl PendingModelDefaults {
+    pub fn push(&self, save: impl FnOnce(&mut App) + 'static) {
+        self.0.borrow_mut().push(Box::new(save));
+    }
+
+    pub fn save(&self, cx: &mut App) {
+        let writes = std::mem::take(&mut *self.0.borrow_mut());
+        for save in writes {
+            save(cx);
+        }
+    }
+
+    pub fn discard(&self) {
+        self.0.borrow_mut().clear();
+    }
+}
+
 pub struct Thread {
     id: acp_v2::SessionId,
     prompt_id: PromptId,
@@ -1349,6 +1335,7 @@ pub struct Thread {
     end_turn_at_next_boundary: bool,
     pending_message: Option<AgentMessage>,
     pub(crate) tools: BTreeMap<SharedString, Arc<dyn AnyAgentTool>>,
+    pub zed_workspace_tools: Option<acp_thread::ZedWorkspaceTools>,
     request_token_usage: HashMap<ClientUserMessageId, language_model::TokenUsage>,
     /// Usage reported since the last summary. `request_token_usage` can't tell
     /// this apart from pre-summary usage within a turn.
@@ -1372,6 +1359,7 @@ pub struct Thread {
     thinking_enabled: bool,
     thinking_effort: Option<String>,
     speed: Option<Speed>,
+    pending_model_defaults: Option<PendingModelDefaults>,
     /// Nothing changed in a thread-only thread is saved as a default.
     thread_only: bool,
     prompt_capabilities_tx: watch::Sender<acp_v2::PromptCapabilities>,
@@ -1498,6 +1486,7 @@ impl Thread {
             end_turn_at_next_boundary: false,
             pending_message: None,
             tools: BTreeMap::default(),
+            zed_workspace_tools: None,
             request_token_usage: HashMap::default(),
             context_usage: None,
             cumulative_token_usage: TokenUsage::default(),
@@ -1519,6 +1508,7 @@ impl Thread {
             thinking_enabled,
             speed,
             thinking_effort,
+            pending_model_defaults: None,
             thread_only: false,
             prompt_capabilities_tx,
             prompt_capabilities_rx,
@@ -1878,6 +1868,7 @@ impl Thread {
             end_turn_at_next_boundary: false,
             pending_message: None,
             tools: BTreeMap::default(),
+            zed_workspace_tools: None,
             request_token_usage: db_thread.request_token_usage.clone(),
             context_usage,
             cumulative_token_usage: db_thread.cumulative_token_usage,
@@ -1894,6 +1885,7 @@ impl Thread {
             summarization_model: None,
             thinking_enabled: db_thread.thinking_enabled,
             thinking_effort: db_thread.thinking_effort,
+            pending_model_defaults: None,
             thread_only: db_thread.thread_only,
             speed: db_thread.speed,
             project,
@@ -2243,6 +2235,10 @@ impl Thread {
         self.thread_only
     }
 
+    pub fn set_pending_model_defaults(&mut self, pending: Option<PendingModelDefaults>) {
+        self.pending_model_defaults = pending;
+    }
+
     pub fn mark_thread_only(&mut self, cx: &mut Context<Self>) {
         self.thread_only = true;
         cx.notify();
@@ -2301,11 +2297,14 @@ impl Thread {
         if self.thread_only || self.is_subagent() {
             return;
         }
-        update_settings_file(
-            self.project.read(cx).fs().clone(),
-            cx,
-            move |settings, _cx| update(settings),
-        );
+        let fs = self.project.read(cx).fs().clone();
+        let save =
+            move |cx: &App| update_settings_file(fs, cx, move |settings, _| update(settings));
+        if let Some(pending) = &self.pending_model_defaults {
+            pending.push(move |cx| save(cx));
+        } else {
+            save(cx);
+        }
     }
 
     pub fn last_message(&self) -> Option<&Message> {
@@ -2388,12 +2387,13 @@ impl Thread {
             self.add_tool(SpawnAgentTool::new(environment.clone()));
         }
 
-        // Sibling-thread tools are exposed at every depth: a subagent should
-        // still be able to kick off independent sibling work on behalf of the
-        // user, even when it can no longer nest further subagents. Visibility
-        // to the model is gated by `CreateThreadToolFeatureFlag` in
-        // `Thread::enabled_tools`.
-        self.add_tool(CreateThreadTool::new(environment.clone()));
+        self.add_tool(CreateThreadTool);
+        self.add_tool(CreateWorktreeTool);
+        self.add_tool(ListProjectsTool);
+        self.add_tool(ListThreadsTool);
+        self.add_tool(ListWorktreesTool);
+        self.add_tool(SendThreadMessageTool);
+        self.add_tool(GetThreadStatusTool);
         self.add_tool(ListAgentsAndModelsTool::new(environment));
     }
 
@@ -4278,12 +4278,6 @@ impl Thread {
         self.pending_title_generation.is_some()
     }
 
-    pub fn cancel_title_generation(&mut self, cx: &mut Context<Self>) {
-        if self.pending_title_generation.take().is_some() {
-            cx.notify();
-        }
-    }
-
     pub fn has_failed_title_generation(&self) -> bool {
         self.title_generation_error.is_some()
     }
@@ -4586,6 +4580,19 @@ impl Thread {
             .tools
             .iter()
             .filter(|(_, tool)| !is_restricted || tool.allow_in_restricted_mode())
+            .filter(|(name, _)| {
+                self.zed_workspace_tools.is_some()
+                    || !matches!(
+                        name.as_ref(),
+                        CreateThreadTool::NAME
+                            | CreateWorktreeTool::NAME
+                            | ListProjectsTool::NAME
+                            | GetThreadStatusTool::NAME
+                            | SendThreadMessageTool::NAME
+                            | ListThreadsTool::NAME
+                            | ListWorktreesTool::NAME
+                    )
+            })
             .filter_map(|(tool_name, tool)| {
                 let terminal_variant = matches!(
                     tool_name.as_ref(),
@@ -6207,6 +6214,15 @@ impl ToolCallEventStream {
         cx.update(|cx| {
             thread.update(cx, |_thread, cx| cx.notify()).ok();
         });
+    }
+
+    pub(crate) fn zed_workspace_tools(&self, cx: &App) -> Option<acp_thread::ZedWorkspaceTools> {
+        self.thread
+            .as_ref()?
+            .upgrade()?
+            .read(cx)
+            .zed_workspace_tools
+            .clone()
     }
 
     /// Returns a future that resolves when the user cancels the tool call.

@@ -151,6 +151,25 @@ pub struct MockConnection;
 pub type ConnectGuard = oneshot::Sender<()>;
 
 impl MockConnection {
+    /// Serve each workspace on this host with an independent protocol session.
+    pub fn serve_sessions(
+        options: &RemoteConnectionOptions,
+        client_cx: &mut TestAppContext,
+        server_cx: &mut TestAppContext,
+        mut serve: impl FnMut(AnyProtoClient, &mut App) + 'static,
+    ) -> Task<()> {
+        let (sender, mut sessions) = mpsc::unbounded();
+        client_cx.update(|cx| *Self::pending(options, cx).proxy_tx.lock() = Some(sender));
+        server_cx.spawn(async move |cx| {
+            while let Some((outgoing, incoming)) = sessions.next().await {
+                cx.update(|cx| {
+                    let channel = ChannelClient::new(incoming, outgoing, cx, "mock-server", false);
+                    serve(channel.into(), cx);
+                });
+            }
+        })
+    }
+
     pub fn intercept_messages(
         options: &RemoteConnectionOptions,
         cx: &mut App,

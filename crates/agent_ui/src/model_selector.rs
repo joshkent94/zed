@@ -83,7 +83,11 @@ impl ModelPickerDelegate {
                             futures::join!(models_task, selected_model_task);
 
                         this.update_in(cx, |this, window, cx| {
-                            this.delegate.models = models.ok();
+                            this.delegate.models = Some(
+                                models
+                                    .log_err()
+                                    .unwrap_or_else(|| AgentModelList::Flat(Vec::new())),
+                            );
                             this.delegate.selected_model = selected_model.ok();
                             this.refresh(window, cx)
                         })
@@ -125,6 +129,10 @@ impl ModelPickerDelegate {
             _settings_subscription: settings_subscription,
             focus_handle,
         }
+    }
+
+    pub(super) fn is_loading(&self) -> bool {
+        self.models.is_none()
     }
 
     pub fn active_model(&self) -> Option<&AgentModelInfo> {

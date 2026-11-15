@@ -625,6 +625,34 @@ impl AcpV2Connection {
         .boxed_local()
     }
 
+    fn attach_title_tool(
+        &self,
+        tool: Option<acp_thread::ThreadTitleSetter>,
+        servers: &mut Vec<acp::McpServer>,
+        project: &Entity<Project>,
+        cx: &App,
+    ) -> Option<super::thread_title::Registration> {
+        let mcp = self
+            .initialize_response
+            .capabilities
+            .session
+            .as_ref()?
+            .mcp
+            .as_ref()?;
+        let (guard, server) = super::thread_title::register(
+            tool,
+            self.connection.clone().into_raw(),
+            mcp.acp.is_some(),
+            mcp.http.is_some(),
+            mcp.stdio.is_some(),
+            project,
+            cx,
+        )
+        .log_err()??;
+        servers.push(server);
+        Some(guard)
+    }
+
     fn session_context(
         &self,
         configurations: Vec<(String, Arc<ContextServerConfiguration>)>,
@@ -794,6 +822,7 @@ impl AcpV2Connection {
         self.sessions.borrow_mut().insert(
             session_id.clone(),
             AcpSession {
+                _title_tool: None,
                 thread: thread.downgrade(),
                 subagent_root: None,
                 replay: None,
@@ -1014,6 +1043,7 @@ impl AcpV2Connection {
         work_dirs: PathList,
         title: Option<SharedString>,
         replay_history: bool,
+        tool: Option<acp_thread::ThreadTitleSetter>,
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
         if is_connection_closed(&self.connection) {
@@ -1077,7 +1107,15 @@ impl AcpV2Connection {
                         log::debug!("Abandoned session initialization ended: {error:#}");
                     }
                     cx.update(|cx| {
-                        self.open_session(session_id, project, work_dirs, title, replay_history, cx)
+                        self.open_session(
+                            session_id,
+                            project,
+                            work_dirs,
+                            title,
+                            replay_history,
+                            tool,
+                            cx,
+                        )
                     })
                     .await
                 });
@@ -1087,6 +1125,7 @@ impl AcpV2Connection {
         let mut request = acp::ResumeSessionRequest::new(session_id.clone(), context.cwd.clone())
             .additional_directories(context.additional_directories.clone())
             .mcp_servers(context.mcp_servers.clone());
+        let registration = self.attach_title_tool(tool, &mut request.mcp_servers, &project, cx);
         if replay_history {
             request = request.replay_from(acp::ReplayFrom::Start(acp::ReplayFromStart::new()));
         }
@@ -1095,6 +1134,9 @@ impl AcpV2Connection {
                 Ok(thread) => thread,
                 Err(error) => return Task::ready(Err(error)),
             };
+        if let Some(session) = self.sessions.borrow_mut().get_mut(&session_id) {
+            session._title_tool = registration;
+        }
         thread.update(cx, |thread, cx| thread.mark_activity_unconfirmed(cx));
         let replay = if replay_history {
             let replay = Rc::new(RefCell::new(super::SessionReplay::default()));
@@ -1390,6 +1432,16 @@ impl AgentConnection for AcpV2Connection {
         work_dirs: PathList,
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
+        self.new_session_with_title_tool(project, work_dirs, None, cx)
+    }
+
+    fn new_session_with_title_tool(
+        self: Rc<Self>,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        tool: Option<acp_thread::ThreadTitleSetter>,
+        cx: &mut App,
+    ) -> Task<Result<Entity<AcpThread>>> {
         let path_style = project.read(cx).path_style(cx);
         let context = match self.session_context(
             mcp_configurations_for_project(&project, cx),
@@ -1402,6 +1454,7 @@ impl AgentConnection for AcpV2Connection {
         let mut request = acp::NewSessionRequest::new(context.cwd.clone())
             .additional_directories(context.additional_directories.clone())
             .mcp_servers(context.mcp_servers.clone());
+        let registration = self.attach_title_tool(tool, &mut request.mcp_servers, &project, cx);
         if self.supports_initial_config_options(cx) {
             // `apply_new_session_defaults` still runs after creation, so defaults the agent
             // ignored here (for example, ones that depend on another option) get another chance.
@@ -1459,6 +1512,9 @@ impl AgentConnection for AcpV2Connection {
                     let thread = cx.update(|cx| {
                         this.create_session_thread(session_id.clone(), project, context, None, cx)
                     })?;
+                    if let Some(session) = this.sessions.borrow_mut().get_mut(&session_id) {
+                        session._title_tool = registration;
+                    }
                     let result = (|| {
                         for notification in notifications {
                             // Traffic for the new session's subagents goes to their own threads,
@@ -1550,7 +1606,19 @@ impl AgentConnection for AcpV2Connection {
         title: Option<SharedString>,
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
-        self.open_session(session_id, project, work_dirs, title, true, cx)
+        self.load_session_with_title_tool(session_id, project, work_dirs, title, None, cx)
+    }
+
+    fn load_session_with_title_tool(
+        self: Rc<Self>,
+        session_id: acp::SessionId,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        title: Option<SharedString>,
+        tool: Option<acp_thread::ThreadTitleSetter>,
+        cx: &mut App,
+    ) -> Task<Result<Entity<AcpThread>>> {
+        self.open_session(session_id, project, work_dirs, title, true, tool, cx)
     }
 
     fn resume_session(
@@ -1561,7 +1629,19 @@ impl AgentConnection for AcpV2Connection {
         title: Option<SharedString>,
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
-        self.open_session(session_id, project, work_dirs, title, false, cx)
+        self.resume_session_with_title_tool(session_id, project, work_dirs, title, None, cx)
+    }
+
+    fn resume_session_with_title_tool(
+        self: Rc<Self>,
+        session_id: acp::SessionId,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        title: Option<SharedString>,
+        tool: Option<acp_thread::ThreadTitleSetter>,
+        cx: &mut App,
+    ) -> Task<Result<Entity<AcpThread>>> {
+        self.open_session(session_id, project, work_dirs, title, false, tool, cx)
     }
 
     fn supports_fork_session(&self) -> bool {
@@ -1898,7 +1978,7 @@ impl AgentConnection for AcpV2Connection {
         }))
     }
 
-    fn set_title(
+    fn set_session_title(
         &self,
         session_id: &acp::SessionId,
         title: SharedString,
@@ -2650,6 +2730,72 @@ mod tests {
                     panic!("Creation ended before its request was observed: {result:?}")
                 }
             }
+        }
+    }
+
+    #[gpui::test]
+    async fn sidebar_title_tool_routes_to_the_session_that_declared_it(cx: &mut TestAppContext) {
+        let mcp = acp::McpCapabilities::new().acp(acp::McpAcpCapabilities::new());
+        let capabilities =
+            acp::AgentCapabilities::new().session(acp::SessionCapabilities::new().mcp(mcp));
+        let harness = SessionHarness::new(capabilities, vec![], vec![], cx).await;
+        let mut sessions = Vec::new();
+        for name in ["first", "second"] {
+            let mut creation = cx.update(|cx| {
+                let tool = acp_thread::ThreadTitleSetter::new(
+                    move |title, _| Task::ready(Ok(format!("{name}: {title}").into())),
+                    cx,
+                );
+                harness.client.clone().new_session_with_title_tool(
+                    harness.project.clone(),
+                    PathList::new(&[session_path("a")]),
+                    Some(tool),
+                    cx,
+                )
+            });
+            let (request, _) = harness.new_request(&mut creation, cx).await;
+            let [acp::McpServer::Acp(server)] = request.mcp_servers.as_slice() else {
+                panic!("expected a scoped server");
+            };
+            harness
+                .new_responses
+                .try_send(Ok(acp::NewSessionResponse::new(name)))
+                .unwrap();
+            sessions.push((creation.await.unwrap(), server.server_id.clone(), name));
+        }
+        for (_, server, name) in &sessions {
+            let discover =
+                acp::MessageMcpRequest::new(server.clone(), "discover", "server/discover");
+            let result = bounded(harness.agent.send_request(discover).block_task(), cx)
+                .await
+                .unwrap();
+            let discovery = serde_json::to_value(result).unwrap();
+            assert_eq!(discovery["result"]["cacheScope"], "private");
+            assert_eq!(discovery["result"]["resultType"], "complete");
+            assert!(discovery["result"]["ttlMs"].is_u64());
+            assert_eq!(
+                discovery["result"]["_meta"]["io.modelcontextprotocol/serverInfo"]["name"],
+                "zed_thread"
+            );
+            let list = acp::MessageMcpRequest::new(server.clone(), "list", "tools/list");
+            let result = bounded(harness.agent.send_request(list).block_task(), cx)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(result).unwrap()["result"]["tools"][0]["name"],
+                acp_thread::ThreadTitleSetter::TOOL_NAME
+            );
+            let request = acp::MessageMcpRequest::new(server.clone(), "rename", "tools/call")
+                .params(serde_json::from_value::<serde_json::Map<String,serde_json::Value>>(json!({
+                    "name": acp_thread::ThreadTitleSetter::TOOL_NAME, "arguments":{"title":"New title"}
+                })).unwrap());
+            let result = bounded(harness.agent.send_request(request).block_task(), cx)
+                .await
+                .unwrap();
+            assert_eq!(
+                serde_json::to_value(result).unwrap()["result"]["content"][0]["text"],
+                format!("{name}: New title")
+            );
         }
     }
 
@@ -4509,7 +4655,7 @@ done
         assert!(
             cx.update(|cx| unsupported
                 .client
-                .set_title(&session_id, "local".into(), cx))
+                .set_session_title(&session_id, "local".into(), cx))
                 .is_none()
         );
         assert!(unsupported.title_requests.is_empty());
@@ -4521,7 +4667,7 @@ done
             .update(|cx| {
                 harness
                     .client
-                    .set_title(&session_id, "  New title  ".into(), cx)
+                    .set_session_title(&session_id, "  New title  ".into(), cx)
             })
             .expect("advertised title");
         let (request, responder) = bounded(harness.title_requests.recv(), cx)

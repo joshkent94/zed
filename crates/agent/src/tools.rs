@@ -21,6 +21,7 @@ mod list_directory_tool;
 mod move_path_tool;
 mod read_file_tool;
 mod rename_tool;
+mod set_zed_thread_title_tool;
 mod skill_tool;
 mod spawn_agent_tool;
 mod symbol_locator;
@@ -30,9 +31,7 @@ mod web_search_tool;
 mod write_file_tool;
 
 use crate::AgentTool;
-use feature_flags::{
-    CreateThreadToolFeatureFlag, FeatureFlagAppExt as _, LspToolFeatureFlag, RenameToolFeatureFlag,
-};
+use feature_flags::{FeatureFlagAppExt as _, LspToolFeatureFlag, RenameToolFeatureFlag};
 use gpui::App;
 use language_model::LanguageModelRequestTool;
 use serde::{
@@ -90,6 +89,7 @@ pub use list_directory_tool::*;
 pub use move_path_tool::*;
 pub use read_file_tool::*;
 pub use rename_tool::*;
+pub use set_zed_thread_title_tool::*;
 pub use skill_tool::*;
 pub use spawn_agent_tool::*;
 pub use symbol_locator::*;
@@ -202,6 +202,7 @@ tools! {
     CopyPathTool,
     CreateDirectoryTool,
     CreateThreadTool,
+    CreateWorktreeTool,
     DeletePathTool,
     DiagnosticsTool,
     EditFileTool,
@@ -209,13 +210,19 @@ tools! {
     FindPathTool,
     FindReferencesTool,
     GetCodeActionsTool,
+    GetThreadStatusTool,
     GoToDefinitionTool,
     GrepTool,
     ListAgentsAndModelsTool,
     ListDirectoryTool,
+    ListProjectsTool,
+    ListThreadsTool,
+    ListWorktreesTool,
     MovePathTool,
     ReadFileTool,
     RenameTool,
+    SetZedThreadTitleTool,
+    SendThreadMessageTool,
     SkillTool,
     SpawnAgentTool,
     TerminalTool,
@@ -237,7 +244,6 @@ pub fn tool_feature_flag_enabled(tool_name: &str, cx: &App) -> bool {
         | GetCodeActionsTool::NAME
         | ApplyCodeActionTool::NAME
         | GoToDefinitionTool::NAME => cx.has_flag::<LspToolFeatureFlag>(),
-        CreateThreadTool::NAME => cx.has_flag::<CreateThreadToolFeatureFlag>(),
         _ => true,
     }
 }
@@ -274,13 +280,9 @@ mod tests {
     }
 
     #[test]
-    fn fetch_and_terminal_are_forbidden_in_restricted_mode() {
-        assert!(!tool_allowed_in_restricted_mode(FetchTool::NAME));
-        assert!(!tool_allowed_in_restricted_mode(TerminalTool::NAME));
-
-        // Every other built-in tool, and unknown (e.g. MCP) tools, are allowed.
+    fn tools_requiring_a_trusted_project_are_forbidden_in_restricted_mode() {
         for name in ALL_TOOL_NAMES {
-            let expected = *name != FetchTool::NAME && *name != TerminalTool::NAME;
+            let expected = !matches!(*name, FetchTool::NAME | TerminalTool::NAME);
             assert_eq!(
                 tool_allowed_in_restricted_mode(name),
                 expected,

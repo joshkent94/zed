@@ -562,6 +562,7 @@ mod tests {
                 activity_generation: thread.activity_generation(),
                 activity_duration: None,
                 stop_reason: Some(acp_v2::StopReason::EndTurn),
+                entry_range: 0..thread.entries().len(),
             });
             thread
                 .update_session_state(

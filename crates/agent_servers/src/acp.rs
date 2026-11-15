@@ -3,6 +3,7 @@ mod debug_log;
 mod runtime;
 mod session_updates;
 mod terminal_updates;
+mod thread_title;
 mod transport;
 mod v1;
 mod v2;
@@ -517,6 +518,7 @@ impl acp_thread::AgentSessionConfigOptions for ReadOnlyConfigOptions {
 }
 
 pub struct AcpSession {
+    _title_tool: Option<thread_title::Registration>,
     thread: WeakEntity<AcpThread>,
     /// The root of an announced child session controls when the child is addressable.
     subagent_root: Option<acp_v2::SessionId>,
@@ -524,7 +526,7 @@ pub struct AcpSession {
     suppress_abort_err: bool,
     session_modes: Option<Rc<RefCell<acp::SessionModeState>>>,
     config_options: Option<ConfigOptions>,
-    default_config_task: Option<Task<()>>,
+    default_config_task: Option<v1::DefaultConfigTask>,
     _release_subscription: Subscription,
 }
 
@@ -780,7 +782,7 @@ fn first_class_terminal_auth_task(
     })
 }
 
-fn is_disconnect_error(error: &anyhow::Error) -> bool {
+pub fn is_disconnect_error(error: &anyhow::Error) -> bool {
     error
         .downcast_ref::<agent_client_protocol::Error>()
         .is_some_and(|error| {
@@ -953,6 +955,7 @@ fn apply_subagent_update(
     sessions.borrow_mut().insert(
         session_id,
         AcpSession {
+            _title_tool: None,
             thread: subagent.downgrade(),
             subagent_root: Some(subagent_root),
             replay,

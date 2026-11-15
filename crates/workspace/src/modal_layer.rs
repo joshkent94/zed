@@ -123,6 +123,25 @@ impl Default for ModalLayer {
     }
 }
 
+impl crate::Workspace {
+    /// Restores an existing form unless the user has opened another modal.
+    pub fn restore_modal<V: ModalView>(
+        &mut self,
+        modal: Entity<V>,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        self.modal_layer.update(cx, |layer, cx| {
+            if layer.has_active_modal() {
+                return false;
+            }
+            layer.show_modal(Box::new(modal), window.focused(cx), window, cx);
+            cx.emit(ModalOpenedEvent);
+            true
+        })
+    }
+}
+
 impl ModalLayer {
     pub fn new() -> Self {
         Self {

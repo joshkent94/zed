@@ -8,7 +8,7 @@ use agent::{ThreadStore, ZED_AGENT_ID};
 use agent_client_protocol::v2::schema as acp;
 use anyhow::Context as _;
 use chrono::{DateTime, Utc};
-use collections::{HashMap, HashSet};
+use collections::{HashMap, HashSet, IndexMap};
 use db::{
     kvp::KeyValueStore,
     sqlez::{
@@ -29,7 +29,7 @@ use ui::{App, Context, SharedString, ThreadItemWorktreeInfo, WorktreeKind};
 use util::{ResultExt as _, paths::PathStyle};
 use workspace::{PathList, SerializedWorkspaceLocation, WorkspaceDb};
 
-use crate::{DEFAULT_THREAD_TITLE, agent_connection_store::AgentConnectedState};
+use crate::DEFAULT_THREAD_TITLE;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, serde::Serialize, serde::Deserialize)]
 pub struct ThreadId(uuid::Uuid);
@@ -42,6 +42,14 @@ impl ThreadId {
     /// Stable, hyphenated string form suitable for use as a key.
     pub fn to_key_string(&self) -> String {
         self.0.hyphenated().to_string()
+    }
+}
+
+impl std::str::FromStr for ThreadId {
+    type Err = uuid::Error;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        value.parse().map(Self)
     }
 }
 
@@ -223,11 +231,13 @@ pub(crate) fn worktree_paths_from_columns(
             })
             .unwrap_or_default()
     };
+    let folders = path_list(folder_paths, folder_paths_order);
+    // Older rows predate the main-worktree columns but still belong to their folders.
     WorktreePaths::from_path_lists(
         path_list(main_worktree_paths, main_worktree_paths_order),
-        path_list(folder_paths, folder_paths_order),
+        folders.clone(),
     )
-    .unwrap_or_else(|_| WorktreePaths::default())
+    .unwrap_or_else(|_| WorktreePaths::from_folder_paths(&folders))
     .with_serialized_delta_clones(delta_clones.as_deref())
 }
 
@@ -353,7 +363,7 @@ pub struct ThreadMetadata {
     pub session_id: Option<acp::SessionId>,
     pub agent_id: AgentId,
     pub title: Option<SharedString>,
-    /// Local rename that takes precedence until an external agent confirms the stored title.
+    /// Explicit sidebar rename from the user or a skill. Session updates preserve it.
     pub title_override: Option<SharedString>,
     pub updated_at: DateTime<Utc>,
     pub created_at: Option<DateTime<Utc>>,
@@ -386,6 +396,10 @@ impl ThreadMetadata {
     }
     pub fn main_worktree_paths(&self) -> &PathList {
         self.worktree_paths.main_worktree_path_list()
+    }
+
+    pub fn is_projectless(&self) -> bool {
+        self.folder_paths().is_empty() && self.remote_connection.is_none()
     }
 
     pub fn references_folder_path(&self, path: &Path) -> bool {
@@ -549,19 +563,25 @@ pub struct ThreadMetadataStore {
     threads_by_main_paths: HashMap<PathList, HashSet<ThreadId>>,
     threads_by_session: HashMap<acp::SessionId, ThreadId>,
     reload_task: Option<Shared<Task<()>>>,
+    reload_generation: usize,
     is_loaded: bool,
-    conversation_subscriptions: HashMap<gpui::EntityId, Subscription>,
-    pending_thread_ops_tx: async_channel::Sender<DbOperation>,
-    title_edits: HashMap<ThreadId, ThreadTitleEdit>,
+    /// Foreground changes made after the current database snapshot was requested.
+    changes_during_reload: Option<HashSet<ThreadId>>,
+    pending_views: IndexMap<gpui::WeakEntity<crate::ConversationView>, Option<ThreadMetadata>>,
+    conversation_subscriptions: HashMap<gpui::EntityId, (ThreadId, [Subscription; 2])>,
+    pending_thread_ops_tx: async_channel::Sender<DbRequest>,
     title_writes: HashMap<ThreadId, Rc<futures::lock::Mutex<()>>>,
     in_flight_archives: HashMap<ThreadId, (Task<()>, async_channel::Sender<()>)>,
     _db_operations_task: Task<()>,
 }
 
-struct ThreadTitleEdit {
-    editor: gpui::AnyWeakEntity,
-    // A previous rename can be acknowledged while its replacement is still being typed.
-    previous_override: Option<SharedString>,
+enum DbRequest {
+    Write(DbOperation),
+    SaveTitle(
+        ThreadMetadata,
+        futures::channel::oneshot::Sender<anyhow::Result<()>>,
+    ),
+    Load(futures::channel::oneshot::Sender<anyhow::Result<Vec<ThreadMetadata>>>),
 }
 
 #[derive(Debug, PartialEq)]
@@ -650,6 +670,31 @@ impl ThreadMetadataStore {
         self.threads.get(thread_id)
     }
 
+    pub(crate) fn title_for_thread(
+        thread: &acp_thread::AcpThread,
+        thread_id: Option<ThreadId>,
+        cx: &App,
+    ) -> Option<SharedString> {
+        if thread.parent_session_id().is_some() || thread.project().read(cx).is_via_collab() {
+            return thread.title();
+        }
+        let store = Self::try_global(cx);
+        let entry = store.as_ref().and_then(|store| {
+            let store = store.read(cx);
+            match thread_id {
+                Some(id) => store.entry(id),
+                None => store.entry_by_session(thread.session_id()),
+            }
+        });
+        entry.and_then(ThreadMetadata::title).or_else(|| {
+            if thread.connection().agent_id() == *ZED_AGENT_ID {
+                thread.title()
+            } else {
+                thread.first_prompt_title().cloned()
+            }
+        })
+    }
+
     /// Returns all threads.
     pub fn entries(&self) -> impl Iterator<Item = &ThreadMetadata> + '_ {
         self.threads.values()
@@ -713,32 +758,73 @@ impl ThreadMetadataStore {
     }
 
     fn reload(&mut self, cx: &mut Context<Self>) -> Shared<Task<()>> {
-        let db = self.db.clone();
-        self.reload_task.take();
-
-        let list_task = cx
-            .background_spawn(async move { db.list().context("Failed to fetch sidebar metadata") });
+        self.reload_generation += 1;
+        let generation = self.reload_generation;
+        self.changes_during_reload = Some(HashSet::default());
+        let (sender, receiver) = futures::channel::oneshot::channel();
+        self.pending_thread_ops_tx
+            .try_send(DbRequest::Load(sender))
+            .log_err();
 
         let reload_task = cx
             .spawn(async move |this, cx| {
-                let Some(rows) = list_task.await.log_err() else {
+                let Some(rows) = receiver.await.log_err().and_then(|result| result.log_err())
+                else {
+                    this.update(cx, |this, _| {
+                        if this.reload_generation == generation {
+                            this.changes_during_reload = None;
+                        }
+                    })
+                    .ok();
                     return;
                 };
 
-                this.update(cx, |this, cx| {
+                let next_reload = this.update(cx, |this, cx| {
+                    if this.reload_generation != generation {
+                        return Some(this.reload_task());
+                    }
+                    let changes = this.changes_during_reload.take().unwrap_or_default();
+                    let local_rows: Vec<_> = changes
+                        .iter()
+                        .filter_map(|id| this.threads.remove(id))
+                        .collect();
                     this.threads.clear();
                     this.threads_by_paths.clear();
                     this.threads_by_main_paths.clear();
                     this.threads_by_session.clear();
 
-                    for row in rows {
+                    for row in rows
+                        .into_iter()
+                        .filter(|row| !changes.contains(&row.thread_id))
+                        .chain(local_rows)
+                    {
                         this.cache_thread_metadata(row);
                     }
                     this.is_loaded = true;
 
+                    for (view, placeholder) in std::mem::take(&mut this.pending_views) {
+                        let Some(view) = view.upgrade() else { continue };
+                        if view.read(cx).failed_to_start() {
+                            continue;
+                        }
+                        if let Some(placeholder) = placeholder
+                            && this.entry(placeholder.thread_id).is_none()
+                        {
+                            this.save(placeholder, cx);
+                        }
+                        this.handle_conversation_event(
+                            view,
+                            &crate::conversation_view::RootThreadUpdated,
+                            cx,
+                        );
+                    }
+
                     cx.notify();
-                })
-                .ok();
+                    None
+                });
+                if let Ok(Some(next_reload)) = next_reload {
+                    next_reload.await;
+                }
             })
             .shared();
         self.reload_task = Some(reload_task.clone());
@@ -757,97 +843,55 @@ impl ThreadMetadataStore {
         cx.notify();
     }
 
-    pub fn edit_title(
-        &mut self,
-        thread_id: ThreadId,
-        editor: &Entity<editor::Editor>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(metadata) = self.entry(thread_id) else {
-            return;
-        };
-        let previous_override = metadata.title_override.clone();
-        let title = editor.read(cx).text(cx);
-        self.title_edits
-            .retain(|_, edit| edit.editor.is_upgradable());
-        let editor = gpui::AnyWeakEntity::from(editor.downgrade());
-        self.title_edits
-            .entry(thread_id)
-            .and_modify(|edit| edit.editor = editor.clone())
-            .or_insert(ThreadTitleEdit {
-                editor,
-                previous_override,
-            });
-        if title.is_empty() {
-            cx.emit(ThreadTitleChanged {
-                thread_id,
-                stored_title: None,
-            });
-        } else {
-            self.set_title_override(thread_id, title.into(), cx);
-        }
-    }
-
-    pub(crate) fn is_editing_title(
-        &self,
-        thread_id: ThreadId,
-        editor: &Entity<editor::Editor>,
-    ) -> bool {
-        self.title_edits
-            .get(&thread_id)
-            .is_some_and(|edit| edit.editor.entity_id() == editor.entity_id())
-    }
-
-    pub fn finish_title_edit(
-        &mut self,
-        thread_id: ThreadId,
-        editor: &Entity<editor::Editor>,
-        cx: &mut Context<Self>,
-    ) -> Option<SharedString> {
-        if !self.is_editing_title(thread_id, editor) {
-            return None;
-        }
-        let edit = self.title_edits.remove(&thread_id)?;
-        let title = editor.read(cx).text(cx);
-        if title.is_empty() {
-            self.replace_title_override(thread_id, edit.previous_override, cx);
-            return None;
-        }
-        self.entry(thread_id)?
-            .title_override
-            .clone()
-            .filter(|current| current.as_ref() == title)
-    }
-
     pub fn set_title_override(
         &mut self,
         thread_id: ThreadId,
         title: SharedString,
         cx: &mut Context<Self>,
-    ) {
-        self.replace_title_override(thread_id, Some(title), cx);
-    }
-
-    fn replace_title_override(
-        &mut self,
-        thread_id: ThreadId,
-        title_override: Option<SharedString>,
-        cx: &mut Context<Self>,
-    ) {
-        let Some(existing) = self.entry(thread_id) else {
-            return;
-        };
-        if existing.title_override != title_override {
-            let metadata = ThreadMetadata {
-                title_override,
-                ..existing.clone()
-            };
-            self.save(metadata, cx);
+    ) -> Task<anyhow::Result<SharedString>> {
+        let title = title.trim();
+        if title.is_empty() {
+            return Task::ready(Err(anyhow::anyhow!("Thread title is empty")));
         }
-        cx.emit(ThreadTitleChanged {
-            thread_id,
-            stored_title: None,
-        });
+        let Some(existing) = self.entry(thread_id) else {
+            return Task::ready(Err(anyhow::anyhow!("Sidebar thread no longer exists")));
+        };
+        let previous_title = existing.title_override.clone();
+        let title = SharedString::from(title.to_owned());
+        let metadata = ThreadMetadata {
+            title_override: Some(title.clone()),
+            ..existing.clone()
+        };
+        let (sender, saved) = futures::channel::oneshot::channel();
+        if self
+            .pending_thread_ops_tx
+            .try_send(DbRequest::SaveTitle(metadata.clone(), sender))
+            .is_err()
+        {
+            return Task::ready(Err(anyhow::anyhow!("Sidebar database is unavailable")));
+        }
+        if let Some(changes) = &mut self.changes_during_reload {
+            changes.insert(thread_id);
+        }
+        self.cache_thread_metadata(metadata);
+        cx.notify();
+        cx.spawn(async move |store, cx| {
+            if let Err(error) = saved.await? {
+                store
+                    .update(cx, |store, cx| {
+                        if let Some(entry) = store.threads.get_mut(&thread_id)
+                            && entry.title_override.as_ref() == Some(&title)
+                        {
+                            entry.title_override = previous_title;
+                            cx.notify();
+                        }
+                        drop(store.reload(cx));
+                    })
+                    .ok();
+                return Err(error);
+            }
+            Ok(title)
+        })
     }
 
     pub fn sync_session_title(
@@ -855,72 +899,53 @@ impl ThreadMetadataStore {
         thread_id: ThreadId,
         session_id: acp::SessionId,
         title: SharedString,
-        connection: impl Future<Output = Result<AgentConnectedState, acp_thread::LoadError>> + 'static,
+        connection: impl Future<
+            Output = Result<
+                crate::agent_connection_store::AgentConnectedState,
+                acp_thread::LoadError,
+            >,
+        > + 'static,
         cx: &mut Context<Self>,
     ) -> Task<anyhow::Result<()>> {
-        // Two editors can rename the same session while the first write is still in flight.
         self.title_writes
             .retain(|_, lock| Rc::strong_count(lock) > 1);
         let lock = self.title_writes.entry(thread_id).or_default().clone();
         cx.spawn(async move |store, cx| {
             let _guard = lock.lock().await;
-            let is_current = |store: &Self, metadata: &ThreadMetadata| {
-                let committed_override = store
-                    .title_edits
-                    .get(&thread_id)
-                    .filter(|edit| edit.editor.is_upgradable())
-                    .map_or(&metadata.title_override, |edit| &edit.previous_override);
-                committed_override.as_ref() == Some(&title)
-                    && metadata
-                        .session_id
-                        .as_ref()
-                        .is_none_or(|id| id == &session_id)
+            let is_current = |store: &Self| {
+                store.entry(thread_id).is_some_and(|entry| {
+                    entry.title_override.as_ref() == Some(&title)
+                        && entry.session_id.as_ref() == Some(&session_id)
+                })
             };
             let connection = connection.await;
             let request = store.update(cx, |store, cx| -> anyhow::Result<_> {
-                if !store
-                    .entry(thread_id)
-                    .is_some_and(|metadata| is_current(store, metadata))
-                {
+                if !is_current(store) {
                     return Ok(None);
                 }
                 let state = connection.map_err(|error| {
                     anyhow::anyhow!("Title saved in Zed. Could not connect to the agent: {error}")
                 })?;
-                Ok(state.connection.set_title(&session_id, title.clone(), cx))
+                Ok(state
+                    .connection
+                    .set_session_title(&session_id, title.clone(), cx))
             })??;
-            let Some(request) = request else {
-                return Ok(());
-            };
-            let result = request.await;
-            store.update(cx, |store, cx| {
-                let Some(mut metadata) = store
-                    .entry(thread_id)
-                    .filter(|metadata| is_current(store, metadata))
-                    .cloned()
-                else {
-                    return Ok(());
-                };
-                let stored_title = result.map_err(|error| {
-                    anyhow::anyhow!("Title saved in Zed. The agent could not save it: {error:#}")
-                })?;
-                metadata.title = Some(stored_title.clone());
-                if let Some(edit) = store
-                    .title_edits
-                    .get_mut(&thread_id)
-                    .filter(|edit| edit.editor.is_upgradable())
-                {
-                    edit.previous_override = None;
-                } else {
-                    metadata.title_override = None;
+            if let Some(request) = request {
+                let result = request.await;
+                let save = store.update(cx, |store, cx| -> anyhow::Result<_> {
+                    if !is_current(store) {
+                        return Ok(None);
+                    }
+                    let confirmed =
+                        result.context("Title saved in Zed. The agent could not save it")?;
+                    Ok((confirmed != title)
+                        .then(|| store.set_title_override(thread_id, confirmed, cx)))
+                })??;
+                if let Some(save) = save {
+                    save.await?;
                 }
-                store.save(metadata, cx);
-                cx.emit(ThreadTitleChanged {
-                    thread_id,
-                    stored_title: Some(stored_title),
-                });
-                Ok(())
-            })?
+            }
+            Ok(())
         })
     }
 
@@ -928,11 +953,15 @@ impl ThreadMetadataStore {
         &mut self,
         thread_id: ThreadId,
         title: SharedString,
+        starting_override: Option<&SharedString>,
         cx: &mut Context<Self>,
     ) {
         let Some(existing) = self.entry(thread_id) else {
             return;
         };
+        if existing.title_override.as_ref() != starting_override {
+            return;
+        }
         if existing.title.as_ref() == Some(&title) && existing.title_override.is_none() {
             return;
         }
@@ -964,8 +993,15 @@ impl ThreadMetadataStore {
         }
 
         self.cache_thread_metadata(metadata.clone());
+        self.queue_write(DbOperation::Upsert(metadata));
+    }
+
+    fn queue_write(&mut self, operation: DbOperation) {
+        if let Some(changes) = &mut self.changes_during_reload {
+            changes.insert(operation.id());
+        }
         self.pending_thread_ops_tx
-            .try_send(DbOperation::Upsert(metadata))
+            .try_send(DbRequest::Write(operation))
             .log_err();
     }
 
@@ -1231,9 +1267,8 @@ impl ThreadMetadataStore {
                     .or_default()
                     .insert(*thread_id);
 
-                self.pending_thread_ops_tx
-                    .try_send(DbOperation::Upsert(thread.clone()))
-                    .log_err();
+                let operation = DbOperation::Upsert(thread.clone());
+                self.queue_write(operation);
             }
         }
 
@@ -1353,47 +1388,36 @@ impl ThreadMetadataStore {
             }
         }
         self.threads.remove(&thread_id);
-        self.title_edits.remove(&thread_id);
-        self.pending_thread_ops_tx
-            .try_send(DbOperation::Delete(thread_id))
-            .log_err();
+        self.queue_write(DbOperation::Delete(thread_id));
         crate::draft_prompt_store::delete(thread_id, cx).detach_and_log_err(cx);
         cx.notify();
-    }
-
-    pub fn unarchived_draft_ids_matching(
-        &self,
-        matches: impl Fn(&ThreadMetadata) -> bool,
-    ) -> Vec<ThreadId> {
-        self.entries()
-            .filter(|thread| thread.is_draft() && !thread.archived && matches(thread))
-            .map(|thread| thread.thread_id)
-            .collect()
-    }
-
-    pub fn delete_all(
-        &mut self,
-        thread_ids: impl IntoIterator<Item = ThreadId>,
-        cx: &mut Context<Self>,
-    ) {
-        for thread_id in thread_ids {
-            self.delete(thread_id, cx);
-        }
     }
 
     fn new(db: ThreadMetadataDb, cx: &mut Context<Self>) -> Self {
         let weak_store = cx.weak_entity();
 
-        cx.observe_new::<crate::ConversationView>(move |_view, _window, cx| {
+        cx.observe_new::<crate::ConversationView>(move |view, _window, cx| {
+            let placeholder = Self::placeholder_metadata(view, cx);
             let view_entity = cx.entity();
             let entity_id = view_entity.entity_id();
+            let thread_id = view.thread_id;
 
             cx.on_release({
                 let weak_store = weak_store.clone();
-                move |_view, cx| {
+                move |view, cx| {
+                    let thread_id = view.thread_id;
+                    let never_started = !view.has_connected();
                     weak_store
-                        .update(cx, |store, _cx| {
+                        .update(cx, |store, cx| {
                             store.conversation_subscriptions.remove(&entity_id);
+                            // Another view of the same draft may still be starting.
+                            let has_other_view = store
+                                .conversation_subscriptions
+                                .values()
+                                .any(|(other_thread_id, _)| *other_thread_id == thread_id);
+                            if never_started && !has_other_view {
+                                store.discard_empty_draft(thread_id, cx);
+                            }
                         })
                         .ok();
                 }
@@ -1402,9 +1426,20 @@ impl ThreadMetadataStore {
 
             weak_store
                 .update(cx, |this, cx| {
-                    let subscription = cx.subscribe(&view_entity, Self::handle_conversation_event);
+                    let subscriptions = [
+                        cx.subscribe(&view_entity, Self::handle_conversation_event),
+                        cx.subscribe(&view_entity, Self::handle_conversation_state_change),
+                    ];
                     this.conversation_subscriptions
-                        .insert(entity_id, subscription);
+                        .insert(entity_id, (thread_id, subscriptions));
+                    if let Some(placeholder) = placeholder {
+                        if !this.is_loaded() {
+                            this.pending_views
+                                .insert(view_entity.downgrade(), Some(placeholder));
+                        } else if this.entry(placeholder.thread_id).is_none() {
+                            this.save(placeholder, cx);
+                        }
+                    }
                 })
                 .ok();
         })
@@ -1414,10 +1449,20 @@ impl ThreadMetadataStore {
         let _db_operations_task = cx.background_spawn({
             let db = db.clone();
             async move {
-                while let Ok(first_update) = rx.recv().await {
-                    let mut updates = vec![first_update];
-                    while let Ok(update) = rx.try_recv() {
-                        updates.push(update);
+                while let Ok(first) = rx.recv().await {
+                    let mut updates = Vec::new();
+                    let mut barrier = None;
+                    // Flush ordinary writes before acknowledging a rename or reading a snapshot.
+                    for request in
+                        std::iter::once(first).chain(std::iter::from_fn(|| rx.try_recv().ok()))
+                    {
+                        match request {
+                            DbRequest::Write(operation) => updates.push(operation),
+                            request => {
+                                barrier = Some(request);
+                                break;
+                            }
+                        }
                     }
                     let updates = Self::dedup_db_operations(updates);
                     for operation in updates {
@@ -1430,6 +1475,16 @@ impl ThreadMetadataStore {
                             }
                         }
                     }
+                    if let Some(DbRequest::SaveTitle(metadata, sender)) = barrier {
+                        if sender.send(db.save(metadata).await).is_err() {
+                            log::debug!("Sidebar rename caller was released");
+                        }
+                    } else if let Some(DbRequest::Load(sender)) = barrier {
+                        // A superseded reload may have dropped its receiver.
+                        sender
+                            .send(db.list().context("Failed to fetch sidebar metadata"))
+                            .ok();
+                    }
                 }
             }
         });
@@ -1441,15 +1496,17 @@ impl ThreadMetadataStore {
             threads_by_main_paths: HashMap::default(),
             threads_by_session: HashMap::default(),
             reload_task: None,
+            reload_generation: 0,
             is_loaded: false,
+            changes_during_reload: None,
+            pending_views: IndexMap::default(),
             conversation_subscriptions: HashMap::default(),
             pending_thread_ops_tx: tx,
-            title_edits: HashMap::default(),
             title_writes: HashMap::default(),
             in_flight_archives: HashMap::default(),
             _db_operations_task,
         };
-        let _ = this.reload(cx);
+        drop(this.reload(cx));
         this
     }
 
@@ -1464,6 +1521,78 @@ impl ThreadMetadataStore {
         ops.into_values().collect()
     }
 
+    /// The row a new thread gets before its session exists, so that it is listed
+    /// while the agent is still starting.
+    fn placeholder_metadata(view: &crate::ConversationView, cx: &App) -> Option<ThreadMetadata> {
+        let project = view.project().read(cx);
+        if view.is_unlisted() || view.root_session_id.is_some() || project.is_via_collab() {
+            return None;
+        }
+        let worktree_paths = project.worktree_paths(cx);
+        if worktree_paths.is_empty() && !project.is_local() {
+            return None;
+        }
+        let now = Utc::now();
+        Some(ThreadMetadata {
+            thread_id: view.thread_id,
+            session_id: None,
+            agent_id: view.agent_key().id(),
+            title: None,
+            title_override: None,
+            created_at: Some(now),
+            interacted_at: Some(now),
+            updated_at: now,
+            worktree_paths,
+            remote_connection: project.remote_connection_options(cx).cloned(),
+            archived: false,
+        })
+    }
+
+    fn handle_conversation_state_change(
+        &mut self,
+        conversation_view: Entity<crate::ConversationView>,
+        _event: &crate::conversation_view::StateChange,
+        cx: &mut Context<Self>,
+    ) {
+        let view = conversation_view.read(cx);
+        if view.failed_to_start() {
+            self.discard_empty_draft(view.thread_id, cx);
+        }
+    }
+
+    /// Starts listing a conversation that was created unlisted.
+    pub(crate) fn list_conversation(
+        &mut self,
+        conversation_view: Entity<crate::ConversationView>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(placeholder) = Self::placeholder_metadata(conversation_view.read(cx), cx)
+            && self.entry(placeholder.thread_id).is_none()
+        {
+            if !self.is_loaded && self.changes_during_reload.is_some() {
+                self.pending_views
+                    .insert(conversation_view.downgrade(), Some(placeholder));
+                return;
+            }
+            self.save(placeholder, cx);
+        }
+        self.handle_conversation_event(
+            conversation_view,
+            &crate::conversation_view::RootThreadUpdated,
+            cx,
+        );
+    }
+
+    /// An empty draft whose session never started has nothing worth keeping.
+    fn discard_empty_draft(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+        if self.entry(thread_id).is_some_and(|thread| {
+            thread.is_draft() && thread.title.is_none() && thread.title_override.is_none()
+        }) && crate::draft_prompt_store::read(thread_id, cx).is_none()
+        {
+            self.delete(thread_id, cx);
+        }
+    }
+
     fn handle_conversation_event(
         &mut self,
         conversation_view: Entity<crate::ConversationView>,
@@ -1472,6 +1601,18 @@ impl ThreadMetadataStore {
     ) {
         let view = conversation_view.read(cx);
         let thread_id = view.thread_id;
+        if view.is_unlisted() {
+            return;
+        }
+        if !self.is_loaded
+            && self.changes_during_reload.is_some()
+            && self.entry(thread_id).is_none()
+        {
+            self.pending_views
+                .entry(conversation_view.downgrade())
+                .or_default();
+            return;
+        }
         let Some(thread) = view.root_thread(cx) else {
             return;
         };
@@ -1490,7 +1631,14 @@ impl ThreadMetadataStore {
         } else {
             Some(thread_ref.session_id().clone())
         };
-        let title = thread_ref.title();
+        let agent_id = thread_ref.connection().agent_id();
+        let title = if agent_id == *ZED_AGENT_ID {
+            thread_ref.title()
+        } else {
+            existing_thread
+                .and_then(|entry| entry.title.clone())
+                .or_else(|| thread_ref.first_prompt_title().cloned())
+        };
         let title_override = existing_thread.and_then(|t| t.title_override.clone());
 
         let updated_at = Utc::now();
@@ -1502,8 +1650,6 @@ impl ThreadMetadataStore {
         let interacted_at = existing_thread
             .map(|t| t.interacted_at)
             .unwrap_or(Some(updated_at));
-
-        let agent_id = thread_ref.connection().agent_id();
 
         // Preserve project-dependent fields for archived threads.
         // The worktree may already have been removed from the
@@ -1524,13 +1670,10 @@ impl ThreadMetadataStore {
                 (worktree_paths, remote_connection)
             };
 
-        // Threads without a folder path (e.g. started in an empty
-        // window) are archived by default so they don't get lost,
-        // because they won't show up in the sidebar. Users can reload
-        // them from the archive.
-        let archived = existing_thread
-            .map(|t| t.archived)
-            .unwrap_or(worktree_paths.is_empty());
+        let archived = existing_thread.map_or_else(
+            || worktree_paths.is_empty() && !thread_ref.project().read(cx).is_local(),
+            |thread| thread.archived,
+        );
 
         let was_draft = existing_thread.map_or(true, |t| t.is_draft());
         if was_draft && !is_draft {
@@ -1566,13 +1709,6 @@ pub enum ThreadMetadataStoreEvent {
 }
 
 impl gpui::EventEmitter<ThreadMetadataStoreEvent> for ThreadMetadataStore {}
-
-pub struct ThreadTitleChanged {
-    pub thread_id: ThreadId,
-    pub stored_title: Option<SharedString>,
-}
-
-impl gpui::EventEmitter<ThreadTitleChanged> for ThreadMetadataStore {}
 
 struct ThreadMetadataDb(ThreadSafeConnection);
 
@@ -2091,6 +2227,46 @@ mod tests {
         }
     }
 
+    #[gpui::test]
+    async fn test_discard_empty_draft_keeps_drafts_with_content(cx: &mut TestAppContext) {
+        init_test(cx);
+        let draft = |title: &str| ThreadMetadata {
+            session_id: None,
+            ..make_metadata("unused", title, Utc::now(), PathList::default())
+        };
+        let empty = draft("");
+        let titled = draft("Titled");
+        let with_prompt = draft("");
+        let ids = [empty.thread_id, titled.thread_id, with_prompt.thread_id];
+        cx.update(|cx| {
+            crate::draft_prompt_store::write(
+                with_prompt.thread_id,
+                &[acp::ContentBlock::Text(acp::TextContent::new("unsent"))],
+                cx,
+            )
+        })
+        .await
+        .unwrap();
+
+        cx.update(|cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                for draft in [empty, titled, with_prompt] {
+                    store.save(draft, cx);
+                }
+                for id in ids {
+                    store.discard_empty_draft(id, cx);
+                }
+            });
+        });
+        cx.run_until_parked();
+
+        let is_listed = cx.update(|cx| {
+            let store = ThreadMetadataStore::global(cx).read(cx);
+            ids.map(|id| store.entry(id).is_some())
+        });
+        assert_eq!(is_listed, [false, true, true]);
+    }
+
     fn init_test(cx: &mut TestAppContext) {
         let fs = FakeFs::new(cx.executor());
         cx.update(|cx| {
@@ -2170,8 +2346,8 @@ mod tests {
             move |connection| {
                 connection.exec_bound::<(ThreadId, Arc<str>)>(
                     "INSERT INTO sidebar_threads \
-                     (thread_id, session_id, title, updated_at, archived) \
-                     VALUES (?1, ?2, 'Legacy thread', '2025-01-15T10:00:00Z', 0)",
+                     (thread_id, session_id, title, updated_at, archived, folder_paths) \
+                     VALUES (?1, ?2, 'Legacy thread', '2025-01-15T10:00:00Z', 0, '/legacy')",
                 )?((thread_id, session_id))
             }
         })
@@ -2187,6 +2363,11 @@ mod tests {
             metadata.session_id,
             Some(acp::SessionId::new(legacy_session_id.0.clone()))
         );
+        assert_eq!(
+            metadata.folder_paths(),
+            &PathList::new(&[Path::new("/legacy")])
+        );
+        assert_eq!(metadata.main_worktree_paths(), metadata.folder_paths());
         assert_eq!(metadata.thread_id, thread_id);
 
         metadata.title_override = Some("Renamed legacy thread".into());
@@ -2246,7 +2427,9 @@ mod tests {
             let store = ThreadMetadataStore::global(cx);
             store.update(cx, |store, cx| {
                 store.save(metadata, cx);
-                store.set_title_override(thread_id, "User Title".into(), cx);
+                store
+                    .set_title_override(thread_id, "User Title".into(), cx)
+                    .detach_and_log_err(cx);
             });
         });
 
@@ -2260,6 +2443,68 @@ mod tests {
             assert_eq!(metadata.title_override.as_deref(), Some("User Title"));
             assert_eq!(metadata.display_title().as_ref(), "User Title");
         });
+    }
+
+    #[gpui::test]
+    async fn sidebar_title_tool_persists_only_the_calling_thread_and_reports_write_errors(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let store = cx.update(|cx| ThreadMetadataStore::global(cx));
+        store.read_with(cx, |store, _| store.reload_task()).await;
+        let first = make_metadata("one", "First", Utc::now(), PathList::default());
+        let second = make_metadata("two", "Second", Utc::now(), PathList::default());
+        let (first_id, second_id) = (first.thread_id, second.thread_id);
+        let tool = store.update(cx, |store, cx| {
+            store.save(first, cx);
+            store.save(second, cx);
+            let store = cx.entity();
+            acp_thread::ThreadTitleSetter::new(
+                move |title, cx| {
+                    store.update(cx, |store, cx| {
+                        store.set_title_override(first_id, title.into(), cx)
+                    })
+                },
+                cx,
+            )
+        });
+        let native = std::sync::Arc::new(agent::SetZedThreadTitleTool(tool.clone()));
+        let saved = cx
+            .update(|cx| {
+                use agent::AgentTool as _;
+                native.run(
+                    agent::ToolInput::ready(serde_json::json!({"title": "   Named by skill   "})),
+                    agent::ToolCallEventStream::test().0,
+                    cx,
+                )
+            })
+            .await
+            .expect("native tool should acknowledge persistence");
+        assert_eq!(saved, "Named by skill");
+        assert!(tool.rename("   ".into()).await.is_err());
+        store.update(cx, |store, cx| store.reload(cx)).await;
+        let db = store.read_with(cx, |store, _| {
+            assert_eq!(
+                store.entry(first_id).unwrap().display_title(),
+                "Named by skill"
+            );
+            assert_eq!(store.entry(second_id).unwrap().display_title(), "Second");
+            store.db.clone()
+        });
+        db.write(|connection| {
+            connection.exec("ALTER TABLE sidebar_threads RENAME TO unavailable_sidebar_threads")?()
+        })
+        .await
+        .unwrap();
+        assert!(tool.rename("Failed rename".into()).await.is_err());
+        db.write(|connection| {
+            connection.exec("ALTER TABLE unavailable_sidebar_threads RENAME TO sidebar_threads")?()
+        })
+        .await
+        .unwrap();
+        assert_eq!(tool.rename("Retry".into()).await.unwrap(), "Retry");
+        store.update(cx, |store, cx| store.delete(first_id, cx));
+        assert!(tool.rename("Deleted".into()).await.is_err());
     }
 
     #[gpui::test]
@@ -2279,7 +2524,17 @@ mod tests {
             let store = ThreadMetadataStore::global(cx);
             store.update(cx, |store, cx| {
                 store.save(metadata, cx);
-                store.set_generated_title(thread_id, "New Generated Title".into(), cx);
+                store.set_generated_title(thread_id, "Stale generation".into(), None, cx);
+                assert_eq!(
+                    store.entry(thread_id).unwrap().display_title(),
+                    "User Title"
+                );
+                store.set_generated_title(
+                    thread_id,
+                    "New Generated Title".into(),
+                    Some(&"User Title".into()),
+                    cx,
+                );
             });
         });
 
@@ -2916,7 +3171,7 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None::<&Path>, cx).await;
-        let connection = StubAgentConnection::new();
+        let connection = StubAgentConnection::new().with_agent_id(ZED_AGENT_ID.clone());
 
         let (panel, mut vcx) = setup_panel_with_project(project, cx);
         crate::test_support::open_thread_with_connection(&panel, connection, &mut vcx);
@@ -3007,9 +3262,7 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn test_threads_without_project_association_are_archived_by_default(
-        cx: &mut TestAppContext,
-    ) {
+    async fn test_projectless_threads_are_listed_by_default(cx: &mut TestAppContext) {
         init_test(cx);
 
         let fs = FakeFs::new(cx.executor());
@@ -3059,8 +3312,8 @@ mod tests {
                 .expect("missing metadata for thread without project association");
             assert!(without_worktree.folder_paths().is_empty());
             assert!(
-                without_worktree.archived,
-                "expected thread without project association to be archived"
+                !without_worktree.archived,
+                "expected thread without project association to remain visible"
             );
 
             let with_worktree = store
@@ -3083,7 +3336,7 @@ mod tests {
 
         let fs = FakeFs::new(cx.executor());
         let project = Project::test(fs, None::<&Path>, cx).await;
-        let connection = Rc::new(StubAgentConnection::new());
+        let connection = Rc::new(StubAgentConnection::new().with_agent_id(ZED_AGENT_ID.clone()));
 
         // Create a regular (non-subagent) thread through the panel.
         let (panel, mut vcx) = setup_panel_with_project(project.clone(), cx);
@@ -3504,6 +3757,186 @@ mod tests {
             );
 
             assert_eq!(store.entry_ids().count(), 3);
+        });
+    }
+
+    #[gpui::test]
+    async fn test_reload_preserves_concurrent_writes_and_deletes(cx: &mut TestAppContext) {
+        init_test(cx);
+        let store = cx.update(|cx| ThreadMetadataStore::global(cx));
+        let paths = PathList::new(&[Path::new("/project")]);
+        let first = make_metadata("first", "First", Utc::now(), paths.clone());
+        let second = make_metadata("second", "Second", Utc::now(), paths.clone());
+        let first_id = first.thread_id;
+        let second_id = second.thread_id;
+        let retained = make_metadata("retained", "Retained", Utc::now(), paths.clone());
+        let retained_id = retained.thread_id;
+
+        let first_load = store.update(cx, |store, cx| {
+            store.save(first, cx);
+            let first_load = store.reload(cx);
+            store.save(retained, cx);
+            drop(store.reload(cx));
+            store.delete(first_id, cx);
+            store.save(second, cx);
+            first_load
+        });
+        first_load.await;
+
+        store.read_with(cx, |store, _| {
+            assert!(store.is_loaded());
+            assert!(store.entry(first_id).is_none());
+            assert!(
+                store
+                    .entry_by_session(&acp::SessionId::new("first"))
+                    .is_none()
+            );
+            let listed: HashSet<_> = store
+                .entries_for_path(&paths, None)
+                .map(|row| row.thread_id)
+                .collect();
+            assert_eq!(listed, [second_id, retained_id].into_iter().collect());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_failed_reload_keeps_store_loaded(cx: &mut TestAppContext) {
+        init_test(cx);
+        let store = cx.update(|cx| ThreadMetadataStore::global(cx));
+        let db = store.read_with(cx, |store, _| store.db.clone());
+        let paths = PathList::new(&[Path::new("/project")]);
+        let rename_table = |from: &'static str, to: &'static str| {
+            db.write(move |connection| {
+                connection.exec(&format!("ALTER TABLE {from} RENAME TO {to}"))?()
+            })
+        };
+
+        rename_table("sidebar_threads", "sidebar_threads_hidden")
+            .await
+            .unwrap();
+        store.update(cx, |store, cx| store.reload(cx)).await;
+
+        let first = make_metadata("first", "First", Utc::now(), paths.clone());
+        let first_id = first.thread_id;
+        store.update(cx, |store, cx| {
+            assert!(store.is_loaded());
+            store.save(first, cx);
+            assert_eq!(store.changes_during_reload, None);
+        });
+        cx.run_until_parked();
+
+        rename_table("sidebar_threads_hidden", "sidebar_threads")
+            .await
+            .unwrap();
+        let second = make_metadata("second", "Second", Utc::now(), paths);
+        let second_id = second.thread_id;
+        store
+            .update(cx, |store, cx| {
+                store.save(second, cx);
+                store.reload(cx)
+            })
+            .await;
+
+        store.read_with(cx, |store, _| {
+            assert!(store.is_loaded());
+            assert_eq!(store.changes_during_reload, None);
+            assert!(store.entry(second_id).is_some());
+            // The write made while the table was missing never reached the database.
+            assert!(store.entry(first_id).is_none());
+        });
+    }
+
+    #[gpui::test]
+    async fn test_imported_session_updated_before_initial_load_is_listed(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None::<&Path>, cx).await;
+        let (panel, mut vcx) = setup_panel_with_project(project, cx);
+        let connection = StubAgentConnection::new().with_supports_load_session(true);
+        panel.update(&mut vcx, |panel, cx| {
+            panel.connection_store().update(cx, |connections, cx| {
+                connections.restart_connection(
+                    crate::Agent::NativeAgent,
+                    Rc::new(crate::test_support::StubAgentServer::new(connection)),
+                    cx,
+                );
+            });
+        });
+        vcx.run_until_parked();
+        let store = cx.update(|cx| ThreadMetadataStore::global(cx));
+        let (reload, reply) = store.update(cx, |store, cx| {
+            // Hold the initial database snapshot while the agent replays its history.
+            let (sender, receiver) = async_channel::unbounded();
+            let original = std::mem::replace(&mut store.pending_thread_ops_tx, sender);
+            store.is_loaded = false;
+            let reload = store.reload(cx);
+            store.pending_thread_ops_tx = original;
+            let DbRequest::Load(reply) = receiver.try_recv().unwrap() else {
+                panic!("expected snapshot request");
+            };
+            (reload, reply)
+        });
+        let session_id = acp::SessionId::new("imported");
+        panel.update_in(&mut vcx, |panel, window, cx| {
+            panel.open_thread(session_id.clone(), None, None, window, cx)
+        });
+        vcx.run_until_parked();
+        let thread = panel.read_with(&vcx, |panel, cx| panel.active_agent_thread(cx).unwrap());
+        thread.update(cx, |thread, cx| {
+            thread.push_user_content_block(None, "Imported history".into(), cx)
+        });
+        vcx.run_until_parked();
+        assert!(store.read_with(cx, |s, _| s.entry_by_session(&session_id).is_none()));
+        reply.send(Ok(Vec::new())).unwrap();
+        reload.await;
+        assert!(store.read_with(cx, |s, _| s.entry_by_session(&session_id).is_some()));
+    }
+
+    #[gpui::test]
+    async fn test_thread_opened_during_initial_load_gets_placeholder(cx: &mut TestAppContext) {
+        struct NeverConnectingAgentServer;
+
+        impl agent_servers::AgentServer for NeverConnectingAgentServer {
+            fn logo(&self) -> ui::IconName {
+                ui::IconName::ZedAgent
+            }
+
+            fn agent_id(&self) -> AgentId {
+                "Test".into()
+            }
+
+            fn connect(
+                &self,
+                _delegate: agent_servers::AgentServerDelegate,
+                _project: Entity<Project>,
+                cx: &mut App,
+            ) -> Task<gpui::Result<Rc<dyn acp_thread::AgentConnection>>> {
+                cx.spawn(async move |_| std::future::pending().await)
+            }
+
+            fn into_any(self: Rc<Self>) -> Rc<dyn std::any::Any> {
+                self
+            }
+        }
+
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs, None::<&Path>, cx).await;
+        let (panel, mut vcx) = setup_panel_with_project(project, cx);
+
+        panel.update_in(&mut vcx, |panel, window, cx| {
+            ThreadMetadataStore::init_global(cx);
+            assert!(!ThreadMetadataStore::global(cx).read(cx).is_loaded());
+            panel.open_external_thread_with_server(Rc::new(NeverConnectingAgentServer), window, cx);
+        });
+        vcx.run_until_parked();
+
+        let thread_id = crate::test_support::active_thread_id(&panel, &vcx);
+        cx.read(|cx| {
+            let store = ThreadMetadataStore::global(cx).read(cx);
+            assert!(store.is_loaded());
+            assert!(store.entry(thread_id).is_some());
         });
     }
 
@@ -4410,7 +4843,7 @@ mod tests {
         )
         .await;
         let project = Project::test(fs, [Path::new("/worktrees/feature")], cx).await;
-        let connection = StubAgentConnection::new();
+        let connection = StubAgentConnection::new().with_agent_id(ZED_AGENT_ID.clone());
 
         let (panel, mut vcx) = setup_panel_with_project(project.clone(), cx);
         crate::test_support::open_thread_with_connection(&panel, connection, &mut vcx);
@@ -4493,6 +4926,31 @@ mod tests {
                 &main_paths_before,
                 "archived thread must retain its main worktree paths after \
                  worktree removal + subsequent thread event"
+            );
+        });
+    }
+
+    #[gpui::test]
+    async fn test_collab_guest_native_thread_omits_sidebar_title_tool(cx: &mut TestAppContext) {
+        init_test(cx);
+        let fs = FakeFs::new(cx.executor());
+        let project = Project::test(fs.clone(), None::<&Path>, cx).await;
+        let (panel, mut vcx) = setup_panel_with_project(project.clone(), cx);
+        project.update(cx, |project, _| project.mark_as_collab_for_testing());
+        panel.update_in(&mut vcx, |panel, window, cx| {
+            let server = agent::NativeAgentServer::new(fs, panel.thread_store().clone());
+            panel.open_external_thread_with_server(Rc::new(server), window, cx);
+        });
+        vcx.run_until_parked();
+        panel.read_with(&vcx, |panel, cx| {
+            let native = panel
+                .active_native_agent_thread(cx)
+                .expect("connected native guest session");
+            assert!(native.read(cx).zed_workspace_tools.is_some());
+            assert!(
+                !native
+                    .read(cx)
+                    .has_registered_tool(acp_thread::ThreadTitleSetter::TOOL_NAME)
             );
         });
     }

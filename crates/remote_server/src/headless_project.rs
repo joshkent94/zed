@@ -393,6 +393,8 @@ impl HeadlessProject {
         session.add_entity_request_handler(Self::handle_open_new_buffer);
         session.add_entity_request_handler(Self::handle_find_search_candidates);
         session.add_entity_request_handler(Self::handle_open_server_settings);
+        session.add_entity_request_handler(Self::handle_list_project_worktrees);
+        session.add_entity_request_handler(Self::handle_get_worktree_pull_request);
         session.add_entity_request_handler(Self::handle_get_directory_environment);
         session.add_entity_request_handler(Self::handle_get_terminal_shell);
         session.add_entity_message_handler(Self::handle_toggle_lsp_logs);
@@ -1532,6 +1534,66 @@ impl HeadlessProject {
             .collect();
 
         Ok(proto::GetRemoteProfilingDataResponse { threads, now_nanos })
+    }
+
+    async fn handle_list_project_worktrees(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::ListProjectWorktrees>,
+        cx: AsyncApp,
+    ) -> Result<proto::GitWorktreesResponse> {
+        let root = PathBuf::from(envelope.payload.root);
+        let include_ancestors = envelope.payload.include_ancestors;
+        anyhow::ensure!(root.is_absolute(), "expected an absolute repository root");
+        let fs = this.read_with(&cx, |this, _| this.fs.clone());
+        cx.update(|cx| {
+            cx.default_global::<managed_resources::ShellEnvironmentLoaded>()
+                .0
+                .clone()
+        })
+        .await;
+        cx.background_spawn(async move {
+            let worktrees =
+                project::git_store::list_project_worktrees(fs.as_ref(), &root, include_ancestors)
+                    .await?;
+            Ok(proto::GitWorktreesResponse {
+                worktrees: worktrees
+                    .iter()
+                    .map(project::git_store::worktree_to_proto)
+                    .collect(),
+            })
+        })
+        .await
+    }
+
+    async fn handle_get_worktree_pull_request(
+        this: Entity<Self>,
+        envelope: TypedEnvelope<proto::GetWorktreePullRequest>,
+        mut cx: AsyncApp,
+    ) -> Result<proto::GetWorktreePullRequestResponse> {
+        let path = PathBuf::from(envelope.payload.worktree_path);
+        anyhow::ensure!(path.is_absolute(), "expected an absolute worktree path");
+        let login_environment = cx.update(|cx| {
+            cx.default_global::<managed_resources::ShellEnvironmentLoaded>()
+                .0
+                .clone()
+        });
+        login_environment.await;
+        let environment = this
+            .update(&mut cx, |this, cx| {
+                this.environment.update(cx, |environment, cx| {
+                    environment.local_directory_environment(
+                        &task::Shell::System,
+                        path.as_path().into(),
+                        cx,
+                    )
+                })
+            })
+            .await
+            .unwrap_or_default();
+        cx.background_spawn(async move {
+            project::git_store::lookup_worktree_pull_request(&path, &environment).await
+        })
+        .await
     }
 
     async fn handle_get_directory_environment(

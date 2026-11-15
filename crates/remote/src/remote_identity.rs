@@ -2,7 +2,7 @@ use crate::RemoteConnectionOptions;
 use std::borrow::Cow;
 
 /// Identifies a remote host for project and workspace matching.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum RemoteConnectionIdentity<'a> {
     Ssh {
         host: Cow<'a, str>,

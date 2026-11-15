@@ -206,6 +206,15 @@ pub trait PickerDelegate: Sized + 'static {
     ) -> bool {
         true
     }
+    /// Use cached selectability when computing it live would be costly during rendering.
+    fn can_select_for_render(
+        &self,
+        ix: usize,
+        window: &mut Window,
+        cx: &mut Context<Picker<Self>>,
+    ) -> bool {
+        self.can_select(ix, window, cx)
+    }
     fn select_on_hover(&self) -> bool {
         true
     }
@@ -1355,7 +1364,7 @@ impl<D: PickerDelegate> Picker<D> {
     ) -> impl IntoElement + use<D> {
         let item_bounds = self.item_bounds.clone();
         let selectable =
-            ix < self.delegate.match_count() && self.delegate.can_select(ix, window, cx);
+            ix < self.delegate.match_count() && self.delegate.can_select_for_render(ix, window, cx);
 
         let supports_multi_select = self.delegate.supports_multi_select();
         let is_multi_selected = supports_multi_select && self.delegate.is_item_selected(ix);

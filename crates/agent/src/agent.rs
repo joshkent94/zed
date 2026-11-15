@@ -521,25 +521,6 @@ impl LanguageModels {
     }
 }
 
-/// Implemented by the UI layer to provide the ability for agent tools to create
-/// sibling threads that appear in the agent panel.
-///
-/// `agent_ui::AgentPanel` installs an implementation of this trait on the
-/// `NativeAgent` when it sets up a connection. Tools in a native-agent thread
-/// then discover and use the host via `NativeThreadEnvironment`. The UI side
-/// is responsible for keeping the installed host current; a host whose
-/// backing UI has been torn down will fail its first request with a clear
-/// error rather than being detected up front.
-pub trait SiblingThreadHost {
-    fn create_sibling_thread(
-        &self,
-        request: SiblingThreadRequest,
-        cx: &mut AsyncApp,
-    ) -> Task<Result<SiblingThreadInfo>>;
-
-    fn list_available_agents(&self, cx: &mut App) -> Result<AvailableAgents>;
-}
-
 pub struct NativeAgent {
     /// Session ID -> Session mapping
     sessions: HashMap<acp_v2::SessionId, Session>,
@@ -551,8 +532,6 @@ pub struct NativeAgent {
     templates: Arc<Templates>,
     /// Cached model information
     models: LanguageModels,
-    /// Handler installed by the UI for `create_thread` / `list_agents_and_models` tools.
-    sibling_thread_host: Option<Rc<dyn SiblingThreadHost>>,
     fs: Arc<dyn Fs>,
     _subscriptions: Vec<Subscription>,
     /// Tracks the lifecycle of global skills directory observation. We
@@ -733,7 +712,6 @@ impl NativeAgent {
                 projects: HashMap::default(),
                 templates,
                 models: LanguageModels::new(cx),
-                sibling_thread_host: None,
                 fs,
                 _subscriptions: subscriptions,
                 skills_state: SkillsState::default(),
@@ -822,14 +800,6 @@ impl NativeAgent {
             })
             .ok();
         }
-    }
-
-    pub fn set_sibling_thread_host(&mut self, host: Rc<dyn SiblingThreadHost>) {
-        self.sibling_thread_host = Some(host);
-    }
-
-    pub fn sibling_thread_host(&self) -> Option<Rc<dyn SiblingThreadHost>> {
-        self.sibling_thread_host.clone()
     }
 
     fn new_session(
@@ -3234,6 +3204,24 @@ fn model_id_to_selection(model_id: &AgentModelId, cx: &App) -> LanguageModelSele
 
 pub static ZED_AGENT_ID: LazyLock<AgentId> = LazyLock::new(|| AgentId::new("Zed Agent"));
 
+pub fn available_agents(project: &Entity<Project>, cx: &App) -> AvailableAgents {
+    let mut agents = vec![available_native_agent(cx)];
+    let project = project.read(cx);
+    if !project.is_via_collab() {
+        let store = project.agent_server_store().read(cx);
+        agents.extend(store.external_agents().map(|id| AvailableAgent {
+            id: id.0.to_string(),
+            name: store.agent_display_name(id).unwrap_or_else(|| id.0.clone()),
+            is_native: false,
+            models: Vec::new(),
+            models_error: Some("ACP model discovery requires a Zed workspace session".into()),
+            cleanup_error: None,
+            reasoning_efforts: Vec::new(),
+        }));
+    }
+    AvailableAgents { agents }
+}
+
 pub fn available_native_agent(cx: &App) -> AvailableAgent {
     let registry = LanguageModelRegistry::read_global(cx);
     let default = registry.default_model();
@@ -3243,15 +3231,40 @@ pub fn available_native_agent(cx: &App) -> AvailableAgent {
             continue;
         }
         let provider_id = provider.id();
-        for model in provider.provided_models(cx) {
+        for model in provider
+            .provided_models(cx)
+            .into_iter()
+            .filter(|model| model.is_disabled().is_none())
+        {
             let id = format!("{}/{}", provider_id.0, model.id().0);
             let is_default = default.as_ref().is_some_and(|default| {
                 default.provider_id == provider_id && default.id == model.id
             });
+            let mut reasoning_efforts = Vec::new();
+            if model.supports_thinking() {
+                reasoning_efforts.extend(model.supported_effort_levels().into_iter().map(
+                    |level| AvailableReasoningEffort {
+                        id: level.value.to_string(),
+                        name: level.name,
+                    },
+                ));
+                reasoning_efforts.push(AvailableReasoningEffort {
+                    id: "on".into(),
+                    name: "On".into(),
+                });
+                if model.supports_disabling_thinking_at_effort(None) {
+                    reasoning_efforts.push(AvailableReasoningEffort {
+                        id: "off".into(),
+                        name: "Off".into(),
+                    });
+                }
+            }
             models.push(AvailableModel {
                 id,
                 name: model.name().0,
                 is_default,
+                reasoning_efforts,
+                reasoning_error: None,
             });
         }
     }
@@ -3260,7 +3273,12 @@ pub fn available_native_agent(cx: &App) -> AvailableAgent {
         id: ZED_AGENT_ID.to_string(),
         name: ZED_AGENT_ID.0.clone(),
         is_native: true,
+        models_error: models
+            .is_empty()
+            .then(|| "No usable models from authenticated Zed Agent providers".into()),
         models,
+        cleanup_error: None,
+        reasoning_efforts: Vec::new(),
     }
 }
 
@@ -3400,15 +3418,19 @@ impl acp_thread::AgentConnection for NativeAgentConnection {
     fn set_title(
         &self,
         session_id: &acp_v2::SessionId,
-        title: SharedString,
-        cx: &mut App,
-    ) -> Option<Task<Result<SharedString>>> {
-        let thread = self.0.read(cx).sessions.get(session_id)?.thread.clone();
-        if thread.read(cx).is_subagent() {
-            return None;
-        }
-        thread.update(cx, |thread, cx| thread.set_title(title.clone(), cx));
-        Some(Task::ready(Ok(title)))
+        cx: &App,
+    ) -> Option<Rc<dyn acp_thread::AgentSessionSetTitle>> {
+        self.0.read_with(cx, |agent, _cx| {
+            agent
+                .sessions
+                .get(session_id)
+                .filter(|s| !s.thread.read(cx).is_subagent())
+                .map(|session| {
+                    Rc::new(NativeAgentSessionSetTitle {
+                        thread: session.thread.clone(),
+                    }) as _
+                })
+        })
     }
 
     fn session_list(&self, cx: &mut App) -> Option<Rc<dyn AgentSessionList>> {
@@ -3641,6 +3663,18 @@ impl acp_thread::AgentSessionTruncate for NativeAgentSessionTruncate {
                 .log_err();
             Ok(())
         })
+    }
+}
+
+struct NativeAgentSessionSetTitle {
+    thread: Entity<Thread>,
+}
+
+impl acp_thread::AgentSessionSetTitle for NativeAgentSessionSetTitle {
+    fn run(&self, title: SharedString, cx: &mut App) -> Task<Result<()>> {
+        self.thread
+            .update(cx, |thread, cx| thread.set_title(title, cx));
+        Task::ready(Ok(()))
     }
 }
 
@@ -3897,38 +3931,11 @@ impl ThreadEnvironment for NativeThreadEnvironment {
         self.resume_subagent_thread(session_id, cx)
     }
 
-    fn create_sibling_thread(
-        &self,
-        request: SiblingThreadRequest,
-        cx: &mut AsyncApp,
-    ) -> Task<Result<SiblingThreadInfo>> {
-        let host = match self
-            .agent
-            .read_with(cx, |agent, _| agent.sibling_thread_host())
-        {
-            Ok(Some(host)) => host,
-            Ok(None) => {
-                return Task::ready(Err(anyhow!(
-                    "No sibling-thread host is registered. This usually means the \
-                     agent panel hasn't been initialized in this workspace."
-                )));
-            }
-            Err(err) => return Task::ready(Err(err)),
-        };
-        host.create_sibling_thread(request, cx)
-    }
-
     fn list_available_agents(&self, cx: &mut App) -> Result<AvailableAgents> {
-        let host = self
-            .agent
-            .read_with(cx, |agent, _| agent.sibling_thread_host())?;
-        if let Some(host) = host {
-            host.list_available_agents(cx)
-        } else {
-            Ok(AvailableAgents {
-                agents: vec![available_native_agent(cx)],
-            })
-        }
+        let project = self
+            .thread
+            .read_with(cx, |thread, _| thread.project().clone())?;
+        Ok(available_agents(&project, cx))
     }
 }
 

@@ -1411,20 +1411,26 @@ mod tests {
             "find_path",
             "find_references",
             "get_code_actions",
+            "get_thread_status",
             "go_to_definition",
             "grep",
             "list_agents_and_models",
+            "list_projects",
+            "list_threads",
+            "list_worktrees",
             "list_directory",
             "open",
             "read_file",
             "rename_symbol",
+            "set_zed_thread_title",
             "thinking",
             // streaming_edit_file uses "edit_file" for permission lookups,
             // so its rules are configured under the edit_file entry.
             "streaming_edit_file",
-            // Sibling/subagent thread creation delegates permission checks to
-            // tool calls inside the spawned thread, not the spawning itself.
+            // These tools do not call the tool permissions settings.
             "create_thread",
+            "create_worktree",
+            "send_thread_message",
             "spawn_agent",
         ];
 
