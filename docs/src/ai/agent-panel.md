@@ -87,9 +87,11 @@ When focus is in the message editor, you can also use {#kb agent::ScrollOutputPa
 
 ### Thread titles {#thread-titles}
 
-Thread titles are auto-generated based on the content of the conversation.
+Zed Agent titles are auto-generated based on the content of the conversation.
 But you can also edit them manually by clicking the title and typing, or regenerate them by clicking the "Regenerate Thread Title" button in the ellipsis menu in the top right of the panel.
 To stop Zed Agent thread titles from being generated automatically, set `agent.auto_generate_thread_titles` to `false`. Threads then use the first line of your first message as their title.
+
+For external agents, Zed uses the first line of your first message as the sidebar title. An imported thread starts with its existing name. You can rename either from the sidebar. Agent skills can call the Zed-provided `set_zed_thread_title` tool with a single `title` string to rename their own thread. External agents need a compatible MCP transport to receive the tool.
 
 ### Following the Agent {#following-the-agent}
 

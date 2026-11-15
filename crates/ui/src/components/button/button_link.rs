@@ -17,6 +17,8 @@ pub struct ButtonLink {
     label: SharedString,
     label_size: LabelSize,
     label_color: Color,
+    line_clamp: Option<usize>,
+    underline_on_hover: bool,
     link: String,
     no_icon: bool,
 }
@@ -28,6 +30,8 @@ impl ButtonLink {
             label: label.into(),
             label_size: LabelSize::Default,
             label_color: Color::Default,
+            line_clamp: None,
+            underline_on_hover: false,
             no_icon: false,
         }
     }
@@ -46,22 +50,52 @@ impl ButtonLink {
         self.label_color = label_color;
         self
     }
+
+    /// Let the link grow with its label up to the given number of lines.
+    pub fn line_clamp(mut self, lines: usize) -> Self {
+        self.line_clamp = Some(lines);
+        self
+    }
+
+    pub fn underline_on_hover(mut self) -> Self {
+        self.underline_on_hover = true;
+        self
+    }
 }
 
 impl RenderOnce for ButtonLink {
-    fn render(self, _window: &mut Window, _cx: &mut App) -> impl IntoElement {
+    fn render(self, _window: &mut Window, cx: &mut App) -> impl IntoElement {
         let id = format!("{}-{}", self.label, self.link);
 
         ButtonLike::new(id)
             .size(ButtonSize::None)
+            .when(self.underline_on_hover, |this| {
+                this.style(ButtonStyle::Transparent)
+            })
+            .when(self.line_clamp.is_some(), |this| this.auto_height())
             .child(
                 h_flex()
+                    .id("link-content")
+                    .when(self.underline_on_hover, |this| {
+                        this.hover(|mut style| {
+                            style.text_style().underline = Some(gpui::UnderlineStyle {
+                                thickness: px(1.),
+                                color: Some(cx.theme().colors().text_muted.opacity(0.4)),
+                                wavy: false,
+                            });
+                            style
+                        })
+                    })
+                    .when(self.line_clamp.is_some(), |this| {
+                        this.min_w_0().max_w_full()
+                    })
                     .gap_0p5()
                     .child(
                         Label::new(self.label)
                             .size(self.label_size)
                             .color(self.label_color)
-                            .underline(),
+                            .when_some(self.line_clamp, |label, lines| label.line_clamp(lines))
+                            .when(!self.underline_on_hover, |label| label.underline()),
                     )
                     .when(!self.no_icon, |this| {
                         this.child(

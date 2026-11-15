@@ -340,8 +340,16 @@ impl SessionSubmissions {
 
     fn prune(&mut self) {
         let retains_recoverable = self.receipt_transport().is_some();
+        // A newer message may be rejected while the last accepted one is still running.
+        let latest_accepted_id = self
+            .records
+            .iter()
+            .filter(|(_, record)| matches!(record.state, SubmissionState::Accepted { .. }))
+            .map(|(id, _)| *id)
+            .max();
         self.records.retain(|id, record| {
             Some(*id) == self.latest_id
+                || Some(*id) == latest_accepted_id
                 || record.is_unsettled()
                 || (retains_recoverable && record.is_recoverable())
         });

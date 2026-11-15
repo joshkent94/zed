@@ -1067,6 +1067,7 @@ impl TerminalBuilder {
             child_exited: None,
             exit_guard: None,
             keyboard_input_sent: false,
+            command_input_sent: false,
             init_command_startup_marker: None,
             init_command_startup_tx: None,
             event_loop_task: Task::ready(Ok(())),
@@ -1358,6 +1359,7 @@ impl TerminalBuilder {
                 child_exited: None,
                 exit_guard: None,
                 keyboard_input_sent: false,
+                command_input_sent: false,
                 init_command_startup_marker: None,
                 init_command_startup_tx: None,
                 event_loop_task: Task::ready(Ok(())),
@@ -1556,6 +1558,8 @@ pub struct Terminal {
     child_exited: Option<ExitStatus>,
     exit_guard: Option<Box<dyn Any + Send>>,
     keyboard_input_sent: bool,
+    /// Set by user input and init commands, but not by terminal protocol replies.
+    command_input_sent: bool,
     init_command_startup_marker: Option<String>,
     init_command_startup_tx: Option<Sender<()>>,
     event_loop_task: Task<Result<(), anyhow::Error>>,
@@ -2248,6 +2252,7 @@ impl Terminal {
         let marker_id = NEXT_INIT_COMMAND_STARTUP_MARKER_ID.fetch_add(1, Ordering::Relaxed);
         self.init_command_startup_marker = Some(init_command_startup_marker(marker_id));
         self.init_command_startup_tx = Some(startup_tx);
+        self.command_input_sent = true;
 
         let shell_kind = self.template.shell.shell_kind(self.path_style.is_windows());
         let mut input = init_command_startup_marker_command(shell_kind, marker_id).into_bytes();
@@ -2323,6 +2328,7 @@ impl Terminal {
     }
 
     fn write_input(&mut self, input: impl Into<Cow<'static, [u8]>>) {
+        self.command_input_sent = true;
         let input = input.into();
         if !self.is_remote_terminal && input.contains(&b'\r') {
             let term = self.term.lock_unfair();
@@ -3208,6 +3214,25 @@ impl Terminal {
 
     pub fn task(&self) -> Option<&TaskState> {
         self.task.as_ref()
+    }
+
+    /// Whether the terminal's process has exited or is a shell that is unused or has nothing
+    /// running under it.
+    /// Returns `false` when this cannot be determined.
+    pub fn is_idle(&self) -> bool {
+        if self.child_exited.is_some() {
+            return true;
+        }
+        if let Some(task) = &self.task {
+            return task.status != TaskStatus::Running;
+        }
+        match &self.terminal_type {
+            TerminalType::Pty { info, .. } => {
+                // A shell runs `login` and its startup files before it reaches a prompt.
+                !self.command_input_sent || info.is_idle_shell(&self.template.shell.program())
+            }
+            TerminalType::DisplayOnly => false,
+        }
     }
 
     pub fn hold_until_exit(&mut self, guard: Box<dyn Any + Send>) {
@@ -6240,6 +6265,57 @@ mod tests {
         panic!(
             "Expected foreground process command name to be {expected:?}, got {command_name:?}; process info: {process_info:?}"
         );
+    }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn shell_is_idle_only_without_foreground_or_background_commands(cx: &mut TestAppContext) {
+        cx.executor().allow_parking();
+        let builder = cx
+            .update(|cx| {
+                TerminalBuilder::new(
+                    None,
+                    TerminalMode::interactive(),
+                    Shell::Program("/bin/bash".into()),
+                    HashMap::default(),
+                    SettingsCursorShape::default(),
+                    AlternateScroll::On,
+                    None,
+                    vec![],
+                    Duration::ZERO,
+                    false,
+                    0,
+                    cx,
+                    vec![],
+                    PathStyle::local(),
+                )
+            })
+            .await
+            .unwrap();
+        let terminal = cx.new(|cx| builder.subscribe(cx));
+        let wait_for = async |idle: bool, cx: &mut TestAppContext| {
+            let start = std::time::Instant::now();
+            while start.elapsed() < Duration::from_secs(10) {
+                if terminal.read_with(cx, |terminal, _| terminal.is_idle()) == idle {
+                    return;
+                }
+                cx.background_executor
+                    .timer(Duration::from_millis(25))
+                    .await;
+            }
+            panic!("shell never became idle={idle}");
+        };
+        assert!(terminal.read_with(cx, |terminal, _| terminal.is_idle()));
+        terminal.update(cx, |terminal, _| {
+            terminal.write_init_command(b"sleep 1\n".as_slice())
+        });
+        wait_for(false, cx).await;
+        wait_for(true, cx).await;
+        for command in ["sleep 1\n", "sleep 1 &\n"] {
+            terminal.update(cx, |terminal, _| terminal.input(command.as_bytes()));
+            wait_for(false, cx).await;
+            wait_for(true, cx).await;
+        }
     }
 
     /// Test that kill_active_task properly terminates both the foreground process

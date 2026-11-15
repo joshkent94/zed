@@ -30,6 +30,25 @@ pub struct Terminals {
 }
 
 impl Project {
+    pub fn busy_terminal(&self, cx: &App) -> Option<Entity<Terminal>> {
+        self.terminals
+            .local_handles
+            .iter()
+            .filter_map(|terminal| terminal.upgrade())
+            .find(|terminal| !terminal.read(cx).is_idle())
+    }
+
+    pub fn close_terminals(&self, cx: &mut App) {
+        for terminal in self
+            .terminals
+            .local_handles
+            .iter()
+            .filter_map(WeakEntity::upgrade)
+        {
+            terminal.update(cx, |terminal, _| terminal.release_pty_resources());
+        }
+    }
+
     pub fn active_entry_directory(&self, cx: &App) -> Option<PathBuf> {
         let entry_id = self.active_entry()?;
         let worktree = self.worktree_for_entry(entry_id, cx)?;

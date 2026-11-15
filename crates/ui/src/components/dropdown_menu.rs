@@ -1,4 +1,4 @@
-use gpui::{Anchor, AnyView, Axis, Entity, Pixels, Point, Role};
+use gpui::{Anchor, AnyView, Axis, Entity, FocusHandle, Pixels, Point, Role};
 
 use crate::{ButtonLike, ContextMenu, PopoverMenu, prelude::*};
 
@@ -33,6 +33,7 @@ pub struct DropdownMenu {
     attach: Option<Anchor>,
     offset: Option<Point<Pixels>>,
     tab_index: Option<isize>,
+    trigger_focus: Option<FocusHandle>,
     aria_label: Option<SharedString>,
     aria_description: Option<SharedString>,
     aria_value: Option<SharedString>,
@@ -58,6 +59,7 @@ impl DropdownMenu {
             attach: None,
             offset: None,
             tab_index: None,
+            trigger_focus: None,
             aria_label: None,
             aria_description: None,
             aria_value: None,
@@ -83,6 +85,7 @@ impl DropdownMenu {
             attach: None,
             offset: None,
             tab_index: None,
+            trigger_focus: None,
             aria_label: None,
             aria_description: None,
             aria_value: None,
@@ -139,6 +142,11 @@ impl DropdownMenu {
 
     pub fn tab_index(mut self, arg: isize) -> Self {
         self.tab_index = Some(arg);
+        self
+    }
+
+    pub fn track_trigger_focus(mut self, focus: &FocusHandle) -> Self {
+        self.trigger_focus = Some(focus.clone());
         self
     }
 
@@ -240,7 +248,10 @@ impl RenderOnce for DropdownMenu {
                         .when(full_width, |this| this.full_width())
                         .size(trigger_size)
                         .disabled(self.disabled)
-                        .when_some(self.tab_index, |this, tab_index| this.tab_index(tab_index)),
+                        .when_some(self.tab_index, |this, tab_index| this.tab_index(tab_index))
+                        .when_some(self.trigger_focus.as_ref(), |this, focus| {
+                            this.track_focus(focus)
+                        }),
                 ),
                 None,
             ),
@@ -265,7 +276,10 @@ impl RenderOnce for DropdownMenu {
                         .when(full_width, |this| this.full_width())
                         .size(trigger_size)
                         .disabled(self.disabled)
-                        .when_some(self.tab_index, |this, tab_index| this.tab_index(tab_index)),
+                        .when_some(self.tab_index, |this, tab_index| this.tab_index(tab_index))
+                        .when_some(self.trigger_focus.as_ref(), |this, focus| {
+                            this.track_focus(focus)
+                        }),
                 ),
             ),
         };

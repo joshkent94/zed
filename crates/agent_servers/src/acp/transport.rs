@@ -1,6 +1,8 @@
 use super::debug_log::{AcpDebugLog, AcpDebugMessageDirection};
 use super::runtime::ProcessStatus;
 use anyhow::{Context as _, Result, anyhow};
+#[cfg(unix)]
+use collections::{HashMap, HashSet};
 use futures::{
     AsyncBufReadExt as _, AsyncWriteExt as _, FutureExt as _, Sink, StreamExt as _,
     future::BoxFuture, io::BufReader, stream::BoxStream,
@@ -12,15 +14,76 @@ use project::{
 };
 use remote::command::RemoteCommand;
 use std::{io, pin::Pin, process::Stdio};
+#[cfg(unix)]
+use sysinfo::{Pid, ProcessRefreshKind, RefreshKind, System};
 use task::{Shell, ShellBuilder};
 use util::{ResultExt as _, process::Child};
 
 pub(super) struct OwnedChild(pub Child);
 
 impl Drop for OwnedChild {
+    #[cfg(not(unix))]
     fn drop(&mut self) {
         self.0.kill().log_err();
     }
+
+    // Agents run commands in their own process groups, which outlive the agent's group.
+    #[cfg(unix)]
+    fn drop(&mut self) {
+        // Another process may have reused the ID of an agent that has exited.
+        if !matches!(self.0.try_status(), Ok(None)) {
+            self.0.kill().log_err();
+            return;
+        }
+        let agent = self.0.id();
+        // A paused agent can't start a command that the process list would miss.
+        signal_process_group(agent as libc::pid_t, libc::SIGSTOP).log_err();
+        let command_groups = descendant_process_groups(agent);
+        self.0.kill().log_err();
+        for group in command_groups {
+            signal_process_group(group, libc::SIGKILL).log_err();
+        }
+    }
+}
+
+#[cfg(unix)]
+fn signal_process_group(group: libc::pid_t, signal: libc::c_int) -> io::Result<()> {
+    if unsafe { libc::killpg(group, signal) } == 0 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() == Some(libc::ESRCH) {
+        Ok(())
+    } else {
+        Err(error)
+    }
+}
+
+#[cfg(unix)]
+fn descendant_process_groups(root: u32) -> HashSet<libc::pid_t> {
+    let system = System::new_with_specifics(
+        RefreshKind::nothing().with_processes(ProcessRefreshKind::nothing().without_tasks()),
+    );
+    let mut children = HashMap::<Pid, Vec<Pid>>::default();
+    for (pid, process) in system.processes() {
+        if let Some(parent) = process.parent() {
+            children.entry(parent).or_default().push(*pid);
+        }
+    }
+
+    let own_group = unsafe { libc::getpgrp() };
+    let mut groups = HashSet::default();
+    let mut pending = vec![Pid::from_u32(root)];
+    while let Some(parent) = pending.pop() {
+        for child in children.remove(&parent).unwrap_or_default() {
+            let group = unsafe { libc::getpgid(child.as_u32() as libc::pid_t) };
+            if group > 1 && group != own_group {
+                groups.insert(group);
+            }
+            pending.push(child);
+        }
+    }
+    groups
 }
 
 impl OwnedChild {

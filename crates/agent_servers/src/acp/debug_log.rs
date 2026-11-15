@@ -82,8 +82,33 @@ impl AcpDebugMessage {
 
     fn parse_value(
         direction: AcpDebugMessageDirection,
-        value: serde_json::Value,
+        mut value: serde_json::Value,
     ) -> Option<ParsedDebugMessage> {
+        if matches!(direction, AcpDebugMessageDirection::Outgoing)
+            && let Some(servers) = value
+                .pointer_mut("/params/mcpServers")
+                .and_then(|servers| servers.as_array_mut())
+        {
+            for server in servers {
+                for field in ["headers", "env"] {
+                    if let Some(entries) = server
+                        .get_mut(field)
+                        .and_then(serde_json::Value::as_array_mut)
+                    {
+                        for entry in entries {
+                            if entry["name"] == acp_thread::ThreadTitleSetter::TOKEN_ENV
+                                || (entry["name"] == "Authorization"
+                                    && entry["value"].as_str().is_some_and(|value| {
+                                        value.starts_with("Bearer zed-thread-")
+                                    }))
+                            {
+                                entry["value"] = "<redacted>".into();
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let object = value.as_object()?;
         // Malformed frames are useful diagnostics, but cannot authorize protocol fallback.
         let valid_envelope = object.get("jsonrpc").and_then(serde_json::Value::as_str)

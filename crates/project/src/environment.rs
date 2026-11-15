@@ -73,7 +73,7 @@ impl ProjectEnvironment {
 
     /// Returns the inherited CLI environment, if this project was opened from the Zed CLI.
     pub(crate) fn get_cli_environment(&self) -> Option<HashMap<String, String>> {
-        if cfg!(any(test, feature = "test-support")) {
+        if cfg!(any(test, feature = "test-support")) && self.cli_environment.is_none() {
             return Some(HashMap::default());
         }
         if let Some(mut env) = self.cli_environment.clone() {

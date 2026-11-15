@@ -43,6 +43,7 @@ parking_lot = { workspace = true, optional = true }
 image.workspace = true
 project.workspace = true
 sandbox.workspace = true
+schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 settings.workspace = true

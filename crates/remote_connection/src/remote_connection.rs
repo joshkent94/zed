@@ -51,6 +51,39 @@ pub struct RemoteConnectionModal {
 }
 
 impl RemoteConnectionPrompt {
+    pub fn for_connection(
+        connection_options: &RemoteConnectionOptions,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (connection_string, nickname, is_wsl, is_devcontainer) = match connection_options {
+            RemoteConnectionOptions::Ssh(options) => (
+                options.connection_string(),
+                options.nickname.clone(),
+                false,
+                false,
+            ),
+            RemoteConnectionOptions::Wsl(options) => {
+                (options.distro_name.clone(), None, true, false)
+            }
+            RemoteConnectionOptions::Docker(options) => (options.name.clone(), None, false, true),
+            #[cfg(feature = "test-support")]
+            RemoteConnectionOptions::Mock(options) => {
+                (format!("mock-{}", options.id), None, false, false)
+            }
+            #[allow(unreachable_patterns)]
+            _ => unreachable!(),
+        };
+        Self::new(
+            connection_string,
+            nickname,
+            is_wsl,
+            is_devcontainer,
+            window,
+            cx,
+        )
+    }
+
     pub fn new(
         connection_string: String,
         nickname: Option<String>,
@@ -242,35 +275,9 @@ impl RemoteConnectionModal {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let (connection_string, nickname, is_wsl, is_devcontainer) = match connection_options {
-            RemoteConnectionOptions::Ssh(options) => (
-                options.connection_string(),
-                options.nickname.clone(),
-                false,
-                false,
-            ),
-            RemoteConnectionOptions::Wsl(options) => {
-                (options.distro_name.clone(), None, true, false)
-            }
-            RemoteConnectionOptions::Docker(options) => (options.name.clone(), None, false, true),
-            #[cfg(feature = "test-support")]
-            RemoteConnectionOptions::Mock(options) => {
-                (format!("mock-{}", options.id), None, false, false)
-            }
-            #[allow(unreachable_patterns)]
-            _ => unreachable!(),
-        };
         Self {
-            prompt: cx.new(|cx| {
-                RemoteConnectionPrompt::new(
-                    connection_string,
-                    nickname,
-                    is_wsl,
-                    is_devcontainer,
-                    window,
-                    cx,
-                )
-            }),
+            prompt: cx
+                .new(|cx| RemoteConnectionPrompt::for_connection(connection_options, window, cx)),
             finished: false,
             paths,
         }
@@ -606,9 +613,7 @@ pub fn dismiss_connection_modal(workspace: &Entity<Workspace>, cx: &mut gpui::As
         .ok();
 }
 
-/// Creates a [`RemoteClient`] by reusing an existing connection from the
-/// global pool. No interactive UI is shown. This should only be called
-/// when [`remote::has_active_connection`] returns `true`.
+/// Connects without interactive prompts, reusing the pool when available.
 pub fn connect_reusing_pool(
     connection_options: RemoteConnectionOptions,
     cx: &mut App,
@@ -647,7 +652,7 @@ impl remote::RemoteClientDelegate for BackgroundRemoteClientDelegate {
         _cx: &mut AsyncApp,
     ) {
         log::warn!(
-            "Pooled remote connection unexpectedly requires a password \
+            "Background remote connection requires a password \
              (prompt: {prompt})"
         );
     }

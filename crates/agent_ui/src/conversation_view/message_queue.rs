@@ -6,6 +6,7 @@ use super::*;
 pub struct QueueEntryId(usize);
 
 pub struct QueueEntry {
+    pub from_workspace_tool: bool,
     pub id: QueueEntryId,
     pub content: Vec<acp_v2::ContentBlock>,
     pub tracked_buffers: Vec<Entity<Buffer>>,
@@ -119,13 +120,18 @@ impl MessageQueue {
     }
 
     pub fn restore_after_failed_send(&mut self, entry: QueueEntry) {
+        self.restore(entry);
+        self.pause();
+    }
+
+    /// Puts an unsent entry back in its original position without pausing the queue.
+    pub fn restore(&mut self, entry: QueueEntry) {
         let index = self
             .entries
             .iter()
             .position(|queued| queued.id.0 > entry.id.0)
             .unwrap_or(self.entries.len());
         self.entries.insert(index, entry);
-        self.pause();
     }
 
     pub fn clear(&mut self) {

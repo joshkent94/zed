@@ -1,3 +1,4 @@
+use crate::thread_metadata_store::ThreadMetadataStore;
 use crate::{Keep, KeepAll, OpenAgentDiff, Reject, RejectAll};
 use acp_thread::{AcpThread, AcpThreadEvent};
 use action_log::{ActionLogTelemetry, LastRejectUndo};
@@ -130,6 +131,17 @@ impl AgentDiffPane {
             focus_handle,
             workspace,
         };
+        if let Some(store) = ThreadMetadataStore::try_global(cx) {
+            let mut previous = this.thread_title(cx);
+            this._subscriptions
+                .push(cx.observe(&store, move |this, _, cx| {
+                    let current = this.thread_title(cx);
+                    if current != previous {
+                        previous = current;
+                        cx.emit(EditorEvent::TitleChanged);
+                    }
+                }));
+        }
         this.update_excerpts(window, cx);
         this
     }
@@ -238,6 +250,10 @@ impl AgentDiffPane {
                 editor.focus_handle(cx).focus(window, cx);
             });
         }
+    }
+
+    fn thread_title(&self, cx: &App) -> Option<SharedString> {
+        ThreadMetadataStore::title_for_thread(self.thread.read(cx), None, cx)
     }
 
     fn handle_acp_thread_event(&mut self, event: &AcpThreadEvent, cx: &mut Context<Self>) {
@@ -542,7 +558,7 @@ impl Item for AgentDiffPane {
     }
 
     fn tab_tooltip_content(&self, cx: &App) -> Option<TabTooltipContent> {
-        let title = self.thread.read(cx).title();
+        let title = self.thread_title(cx);
 
         Some(TabTooltipContent::Custom(Box::new(Tooltip::element({
             let title = title.map(|title| title.to_string());
@@ -682,7 +698,7 @@ impl Item for AgentDiffPane {
     }
 
     fn tab_content_text(&self, _detail: usize, cx: &App) -> SharedString {
-        match self.thread.read(cx).title() {
+        match self.thread_title(cx) {
             Some(title) => format!("Review: {}", truncate_and_trailoff(&title, 20)).into(),
             None => "Review".into(),
         }

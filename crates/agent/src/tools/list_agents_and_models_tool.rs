@@ -1,5 +1,7 @@
+use acp_thread::{ListZedAgents, ZedWorkspaceToolCall};
 use agent_client_protocol::v2::schema as acp;
 use anyhow::Result;
+use futures::FutureExt as _;
 use gpui::{App, SharedString, Task};
 use language_model::LanguageModelToolResultContent;
 use schemars::JsonSchema;
@@ -19,6 +21,8 @@ use crate::{AgentTool, AvailableAgents, ThreadEnvironment, ToolCallEventStream, 
 /// Call this before either tool if you need to pick a specific agent or a
 /// non-default model (for example, to use a cheaper model for bulk work). If
 /// you're happy with the user's current defaults, you don't need to call this.
+/// Zed starts a temporary session for each ACP agent and closes it after
+/// reading its model and reasoning options.
 #[derive(Debug, Clone, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "snake_case")]
 pub struct ListAgentsAndModelsToolInput {}
@@ -52,7 +56,7 @@ impl AgentTool for ListAgentsAndModelsTool {
     type Input = ListAgentsAndModelsToolInput;
     type Output = ListAgentsAndModelsToolOutput;
 
-    const NAME: &'static str = "list_agents_and_models";
+    const NAME: &'static str = acp_thread::LIST_AGENTS_AND_MODELS;
 
     fn kind() -> acp::ToolKind {
         acp::ToolKind::Other
@@ -69,15 +73,32 @@ impl AgentTool for ListAgentsAndModelsTool {
     fn run(
         self: Arc<Self>,
         _input: ToolInput<Self::Input>,
-        _event_stream: ToolCallEventStream,
+        events: ToolCallEventStream,
         cx: &mut App,
     ) -> Task<Result<Self::Output, Self::Output>> {
-        let result = self.environment.list_available_agents(cx);
-        Task::ready(match result {
-            Ok(agents) => Ok(ListAgentsAndModelsToolOutput::Success(agents)),
-            Err(error) => Err(ListAgentsAndModelsToolOutput::Error {
-                error: error.to_string(),
-            }),
+        let tools = events.zed_workspace_tools(cx);
+        let environment = self.environment.clone();
+        cx.spawn(async move |cx| {
+            let result = if let Some(tools) = tools {
+                let call = async {
+                    let value = tools
+                        .call(ZedWorkspaceToolCall::ListAgentsAndModels(ListZedAgents {}))
+                        .await?;
+                    Ok(serde_json::from_value(value)?)
+                };
+                futures::select_biased! {
+                    _ = events.cancelled_by_user().fuse() => Err(anyhow::anyhow!("Request cancelled")),
+                    result = call.fuse() => result,
+                }
+            } else {
+                cx.update(|cx| environment.list_available_agents(cx))
+            };
+            match result {
+                Ok(agents) => Ok(ListAgentsAndModelsToolOutput::Success(agents)),
+                Err(error) => Err(ListAgentsAndModelsToolOutput::Error {
+                    error: format!("{error:#}"),
+                }),
+            }
         })
     }
 }

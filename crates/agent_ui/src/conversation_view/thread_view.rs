@@ -101,6 +101,7 @@ impl ThreadRecovery {
         session_id: Option<&acp_v2::SessionId>,
         recovery: Option<&Self>,
         saved_submissions: &[SavedSubmission],
+        pending_initial_prompt: Option<&str>,
     ) -> Result<String> {
         #[derive(serde::Serialize)]
         struct SavedInput<'a> {
@@ -110,9 +111,13 @@ impl ThreadRecovery {
             submissions: Vec<(&'a [acp_v2::ContentBlock], &'a SubmissionState)>,
         }
 
+        let initial_draft = pending_initial_prompt
+            .map(|prompt| acp_v2::ContentBlock::Text(acp_v2::TextContent::new(prompt)));
         Ok(serde_json::to_string_pretty(&SavedInput {
             session_id,
-            draft: recovery.map_or(&[], |recovery| recovery.draft.as_slice()),
+            draft: recovery.map_or(initial_draft.as_slice(), |recovery| {
+                recovery.draft.as_slice()
+            }),
             queued: recovery
                 .into_iter()
                 .flat_map(|recovery| &recovery.queued)
@@ -730,6 +735,23 @@ impl PermissionSelection {
     }
 }
 
+enum EffortSelectorStyle {
+    Standalone,
+    Split,
+    Modal,
+}
+
+type ObserveWorkspaceSubmission =
+    Box<dyn FnOnce(&Entity<AcpThread>, SubmissionId, usize, &mut App)>;
+
+pub(super) struct WorkspacePrompt {
+    pub batch: Option<uuid::Uuid>,
+    pub reservation: Option<crate::coordinators::Reservation>,
+    pub receipt: futures::channel::oneshot::Sender<Result<bool>>,
+    pub observe: ObserveWorkspaceSubmission,
+    pub follow_up: bool,
+}
+
 pub struct ThreadView {
     pub(crate) root_thread_id: ThreadId,
     pub session_id: acp_v2::SessionId,
@@ -745,8 +767,8 @@ pub struct ThreadView {
     pub workspace: WeakEntity<Workspace>,
     pub entry_view_state: Entity<EntryViewState>,
     pub title_editor: Entity<Editor>,
+    title_editor_dirty: bool,
     title_editor_sync_version: Option<(gpui::EntityId, clock::Global)>,
-    title_edited: bool,
     pub config_options_view: Option<Entity<ConfigOptionsView>>,
     pub mode_selector: Option<Entity<ModeSelector>>,
     pub model_selector: Option<Entity<ModelSelectorPopover>>,
@@ -775,6 +797,7 @@ pub struct ThreadView {
     pub should_be_following: bool,
     pub editing_message: Option<usize>,
     pub message_queue: MessageQueue,
+    waiting_for_worker_slot: Option<Task<()>>,
     pub turn_fields: TurnFields,
     pub discarded_partial_edits: HashSet<acp_v2::ToolCallId>,
     pub is_loading_contents: bool,
@@ -851,7 +874,8 @@ pub struct TurnFields {
     pub reported_activity_generation: Option<u64>,
 }
 
-enum QueuedMessageDispatchSource {
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum QueuedMessageDispatchSource {
     Automatic,
     Manual,
 }
@@ -984,7 +1008,7 @@ impl ThreadView {
         Some(ThreadRecovery {
             session_id: thread.session_id().clone(),
             work_dirs: thread.work_dirs().cloned(),
-            title: thread.title(),
+            title: self.title(cx),
             submissions: thread
                 .recoverable_submissions()
                 .map(|(_, record)| SavedSubmission {
@@ -1054,6 +1078,9 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        if thread.read(cx).parent_session_id().is_none() {
+            crate::coordinators::register(root_thread_id, &thread, cx);
+        }
         let session_id = thread.read(cx).session_id().clone();
         let parent_session_id = thread.read(cx).parent_session_id().cloned();
 
@@ -1159,17 +1186,25 @@ impl ThreadView {
         }
 
         let (title_editor, title_editor_sync_version) = {
-            let metadata = ThreadMetadataStore::try_global(cx)
-                .and_then(|store| store.read(cx).entry(root_thread_id).cloned());
-            let initial_title = if parent_session_id.is_none() {
-                metadata
-                    .as_ref()
-                    .and_then(|metadata| metadata.title_override.clone())
-            } else {
-                None
+            let initial_title =
+                ThreadMetadataStore::title_for_thread(thread.read(cx), Some(root_thread_id), cx);
+            if parent_session_id.is_none()
+                && let Some(store) = ThreadMetadataStore::try_global(cx)
+            {
+                let mut previous = initial_title.clone();
+                subscriptions.push(cx.observe_in(&store, window, move |this, _, window, cx| {
+                    let current = this.title(cx);
+                    if current != previous {
+                        previous = current.clone();
+                        this.sync_title_editor(
+                            current.unwrap_or_else(|| DEFAULT_THREAD_TITLE.into()),
+                            window,
+                            cx,
+                        );
+                    }
+                }));
             }
-            .or_else(|| thread.read(cx).title())
-            .unwrap_or_else(|| DEFAULT_THREAD_TITLE.into());
+            let initial_title = initial_title.unwrap_or_else(|| DEFAULT_THREAD_TITLE.into());
             let editor = cx.new(|cx| {
                 let mut editor = Editor::single_line(window, cx);
                 editor.set_text(initial_title, window, cx);
@@ -1179,41 +1214,6 @@ impl ThreadView {
             subscriptions.push(cx.subscribe_in(&editor, window, Self::handle_title_editor_event));
             (editor, version)
         };
-
-        if parent_session_id.is_none()
-            && let Some(store) = ThreadMetadataStore::try_global(cx)
-        {
-            subscriptions.push(cx.subscribe_in(
-                &store,
-                window,
-                |this,
-                 store,
-                 event: &crate::thread_metadata_store::ThreadTitleChanged,
-                 window,
-                 cx| {
-                    if event.thread_id != this.root_thread_id {
-                        return;
-                    }
-                    let Some(metadata) = store.read(cx).entry(event.thread_id) else {
-                        return;
-                    };
-                    let display_title = metadata.display_title();
-                    if let Some(title) = &event.stored_title {
-                        if metadata.title.as_ref() == Some(title) {
-                            this.thread.update(cx, |thread, cx| {
-                                thread.update_session_info(
-                                    acp_v2::SessionInfoUpdate::new().title(title.to_string()),
-                                    cx,
-                                );
-                            });
-                        }
-                    } else if let Some(thread) = this.as_native_thread(cx) {
-                        thread.update(cx, |thread, cx| thread.cancel_title_generation(cx));
-                    }
-                    this.sync_title_editor(display_title, window, cx);
-                },
-            ));
-        }
 
         subscriptions.push(cx.subscribe_in(
             &entry_view_state,
@@ -1358,7 +1358,7 @@ impl ThreadView {
             entry_view_state,
             title_editor,
             title_editor_sync_version,
-            title_edited: false,
+            title_editor_dirty: false,
             config_options_view,
             mode_selector,
             model_selector,
@@ -1386,6 +1386,7 @@ impl ThreadView {
             should_be_following: false,
             editing_message: None,
             message_queue: MessageQueue::default(),
+            waiting_for_worker_slot: None,
             turn_fields: TurnFields::default(),
             discarded_partial_edits: HashSet::default(),
             is_loading_contents: false,
@@ -1604,6 +1605,10 @@ impl ThreadView {
         }
     }
 
+    pub fn title(&self, cx: &App) -> Option<SharedString> {
+        ThreadMetadataStore::title_for_thread(self.thread.read(cx), Some(self.root_thread_id), cx)
+    }
+
     fn is_subagent(&self) -> bool {
         self.parent_session_id.is_some()
     }
@@ -1631,6 +1636,26 @@ impl ThreadView {
         } else {
             self.message_editor.clone()
         }
+    }
+
+    pub(super) fn can_queue_workspace_message(&self, cx: &App) -> bool {
+        let thread = self.thread.read(cx);
+        !self.is_loading_contents
+            && self.editing_message.is_none()
+            && !thread.is_observation_closed()
+            && !thread.is_waiting_for_confirmation()
+            && thread.foreground_activity() == acp_thread::ForegroundActivity::Running
+    }
+
+    pub(crate) fn can_receive_workspace_message(&self, cx: &App) -> bool {
+        let thread = self.thread.read(cx);
+        !self.is_loading_contents
+            && !self.has_queued_messages()
+            && self.editing_message.is_none()
+            && thread.foreground_activity() == acp_thread::ForegroundActivity::Idle
+            && !thread.is_waiting_for_confirmation()
+            && !thread.has_unsettled_submissions()
+            && !thread.is_observation_closed()
     }
 
     pub fn has_queued_messages(&self) -> bool {
@@ -2382,15 +2407,26 @@ impl ThreadView {
             }
         }
 
+        self.submit_editor_prompt(window, cx).detach_and_log_err(cx);
+    }
+
+    pub(crate) fn submit_editor_prompt(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<bool>> {
+        let message_editor = self.message_editor.clone();
+        let text = message_editor.read(cx).text(cx);
         // A built-in command (e.g. `/compact`): run the bare command without
         // echoing it as a user message, and queue any trailing text the user
         // typed so it isn't silently dropped.
-        let native_command =
-            leading_native_command(text, self.session_capabilities.read().available_commands());
+        let native_command = leading_native_command(
+            text.trim(),
+            self.session_capabilities.read().available_commands(),
+        );
         if let Some(command_name) = native_command {
             cx.emit(AcpThreadViewEvent::Interacted);
-            self.send_command_queueing_remainder(message_editor, command_name, window, cx);
-            return;
+            return self.send_command_queueing_remainder(message_editor, command_name, window, cx);
         }
 
         cx.emit(AcpThreadViewEvent::Interacted);
@@ -2407,7 +2443,7 @@ impl ThreadView {
         command_name: String,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Task<Result<bool>> {
         // Resolve the editor contents before clearing it: the resolve task
         // reads the editor lazily, so clearing first would wipe the contents.
         let contents = self.resolve_message_contents(&message_editor, cx);
@@ -2451,11 +2487,10 @@ impl ThreadView {
                     true,
                     window,
                     cx,
-                );
-            })?;
-            anyhow::Ok(())
+                )
+            })?
+            .await
         })
-        .detach_and_log_err(cx);
     }
 
     pub fn send_impl(
@@ -2463,7 +2498,7 @@ impl ThreadView {
         message_editor: Entity<MessageEditor>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Task<Result<bool>> {
         let contents = self.resolve_message_contents(&message_editor, cx);
 
         self.thread_error.take();
@@ -2497,7 +2532,7 @@ impl ThreadView {
             Ok(Some((contents, tracked_buffers)))
         });
 
-        self.send_content(contents_task, false, window, cx);
+        self.send_content(contents_task, false, window, cx)
     }
 
     pub fn send_content(
@@ -2508,11 +2543,35 @@ impl ThreadView {
         is_native_command: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) {
+    ) -> Task<Result<bool>> {
+        self.send_content_with_submission(contents_task, is_native_command, None, None, window, cx)
+    }
+
+    pub(super) fn send_content_with_submission(
+        &mut self,
+        contents_task: Task<Result<Option<(Vec<acp_v2::ContentBlock>, Vec<Entity<Buffer>>)>>>,
+        is_native_command: bool,
+        mut workspace_prompt: Option<WorkspacePrompt>,
+        queued: Option<(QueueEntry, QueuedMessageDispatchSource)>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Task<Result<bool>> {
+        let root_id = self.root_thread_id;
+        let queued_by_tool = queued.as_ref().is_some_and(|(entry, source)| {
+            entry.from_workspace_tool && *source == QueuedMessageDispatchSource::Automatic
+        });
+        let unsent_entry = Rc::new(RefCell::new(queued.map(|(entry, _)| entry)));
+        let automatic = workspace_prompt.is_some() || queued_by_tool;
+        let batch = workspace_prompt.as_ref().and_then(|prompt| prompt.batch);
         let session_id = self.thread.read(cx).session_id().clone();
         let parent_session_id = self.thread.read(cx).parent_session_id().cloned();
         let agent_telemetry_id = self.thread.read(cx).connection().telemetry_id();
-        let is_first_message = self.thread.read(cx).entries().is_empty();
+        let is_first_user_message = !self
+            .thread
+            .read(cx)
+            .entries()
+            .iter()
+            .any(|entry| entry.user_message().is_some());
         let thread = self.thread.downgrade();
 
         self.is_loading_contents = true;
@@ -2528,13 +2587,17 @@ impl ThreadView {
 
         let side = crate::agent_sidebar_side(cx);
 
-        let task = cx.spawn_in(window, async move |this, cx| {
-            let Some((contents, tracked_buffers)) = contents_task.await? else {
-                return Ok(());
+        let task = cx.spawn_in(window, {
+            let unsent_entry = unsent_entry.clone();
+            async move |this, cx| {
+            let Some((mut contents, tracked_buffers)) = contents_task.await? else {
+                return anyhow::Ok(Ok(false));
             };
 
             let uses_reported_activity =
                 thread.read_with(cx, |thread, _| thread.uses_reported_activity())?;
+            let has_receipts =
+                thread.read_with(cx, |thread, _| thread.has_submission_receipts())?;
             let generation = this.update(cx, |this, cx| {
                 this.clear_external_source_prompt_warning(cx);
                 this.thread_error.take();
@@ -2563,7 +2626,7 @@ impl ThreadView {
                     .ok();
                 })
             });
-            if is_first_message && thread.read_with(cx, |thread, _cx| thread.title().is_none())? {
+            if is_first_user_message {
                 let mut text = String::new();
                 let mut previous_text = false;
                 for block in &contents {
@@ -2590,37 +2653,148 @@ impl ThreadView {
                 if !text.is_empty() {
                     let title: SharedString = util::truncate_and_trailoff(text, 200).into();
                     thread.update(cx, |thread, cx| {
-                        thread.set_provisional_title(title, cx);
+                        thread.set_first_prompt_title(title, cx);
                     })?;
                 }
             }
 
-            let turn_start_time = Instant::now();
-            let send = thread.update(cx, |thread, cx| {
-                thread.action_log().update(cx, |action_log, cx| {
-                    for buffer in tracked_buffers {
-                        action_log.buffer_read(buffer, cx)
-                    }
-                });
-                drop(guard);
-
-                telemetry::event!(
-                    "Agent Message Sent",
-                    agent = agent_telemetry_id,
-                    session = session_id,
-                    parent_session_id = parent_session_id.as_ref().map(|id| id.to_string()),
-                    model = model_id,
-                    mode = mode_id,
-                    side = side
-                );
-
-                if is_native_command {
-                    thread.send_command(contents, cx)
-                } else {
-                    thread.send(contents, cx)
+            let coordinator_generation =
+                cx.update(|_, cx| crate::coordinators::generation(root_id, cx))?;
+            let (run, write, instructions) = cx.update(|_, cx| {
+                if let Some(reservation) = workspace_prompt
+                    .as_mut()
+                    .and_then(|prompt| prompt.reservation.take())
+                {
+                    reservation.release_for_send(root_id, cx)?;
                 }
-            })?;
+                crate::coordinators::begin(root_id, automatic, batch, cx)
+            })??;
+            if let Some(write) = write {
+                if let Err(error) = write.await {
+                    if let Some(run) = run {
+                        cx.update(|_, cx| {
+                            crate::coordinators::finish(
+                                root_id,
+                                run,
+                                "failed",
+                                &error.to_string(),
+                                cx,
+                            )
+                        })?;
+                    }
+                    return Err(error);
+                }
+                if let Some(instructions) = instructions
+                    && !is_native_command
+                {
+                    contents.push(acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
+                        instructions,
+                    )));
+                }
+            }
+            let turn_start_time = Instant::now();
+            let sending = thread
+                .update(cx, |thread, cx| {
+                    crate::coordinators::check_send(root_id, automatic, batch, cx)?;
+                    if batch.is_some() {
+                        let project = thread.project().read(cx);
+                        anyhow::ensure!(
+                            !project.is_disconnected(cx)
+                                && !project::trusted_worktrees::TrustedWorktrees::has_restricted_worktrees(
+                                    &project.worktree_store(), cx
+                                ),
+                            "Coordinator project unavailable or untrusted"
+                        );
+                    }
+                    if workspace_prompt
+                        .as_ref()
+                        .is_some_and(|prompt| prompt.follow_up)
+                    {
+                        anyhow::ensure!(
+                            thread.foreground_activity() == acp_thread::ForegroundActivity::Idle
+                                && !thread.is_waiting_for_confirmation()
+                                && !thread.has_unsettled_submissions()
+                                && !thread.is_observation_closed(),
+                            "The target Zed thread is busy or disconnected"
+                        );
+                    }
+                    let entry_start = thread.entries().len();
+                    thread.action_log().update(cx, |action_log, cx| {
+                        for buffer in tracked_buffers {
+                            action_log.buffer_read(buffer, cx)
+                        }
+                    });
+                    drop(guard);
+
+                    telemetry::event!(
+                        "Agent Message Sent",
+                        agent = agent_telemetry_id,
+                        session = session_id,
+                        parent_session_id = parent_session_id.as_ref().map(|id| id.to_string()),
+                        model = model_id,
+                        mode = mode_id,
+                        side = side
+                    );
+
+                    let send = if is_native_command {
+                        thread.send_command(contents, cx)
+                    } else {
+                        thread.send(contents, cx)
+                    };
+                    // Legacy transports only resolve the response after the entire turn.
+                    // A resumed coordinator needs its tools during that turn.
+                    if !has_receipts && coordinator_generation.is_some()
+                        && thread.foreground_activity() == acp_thread::ForegroundActivity::Running
+                    {
+                        crate::coordinators::accepted(
+                            root_id,
+                            !automatic,
+                            !is_native_command,
+                            coordinator_generation,
+                            cx,
+                        );
+                    }
+                    Ok((send, entry_start))
+                })
+                .and_then(|result| result);
+            if let Err(error) = &sending
+                && let Some(run) = run
+            {
+                cx.update(|_, cx| {
+                    crate::coordinators::finish(root_id, run, "failed", &error.to_string(), cx)
+                })?;
+            }
+            let (send, entry_start) = sending?;
+            unsent_entry.take();
             let submission_id = send.id;
+            if let Some(run) = run {
+                this.update(cx, |this, cx| {
+                    super::workspace_tools::threads::observe_run(
+                        root_id,
+                        run,
+                        &this.thread,
+                        submission_id,
+                        entry_start,
+                        cx,
+                    )
+                })?;
+            }
+
+            let submitted = if let Some(prompt) = workspace_prompt.take() {
+                this.update(cx, |this, cx| {
+                    (prompt.observe)(&this.thread, submission_id, entry_start, cx);
+                })?;
+                if has_receipts {
+                    Some(prompt.receipt)
+                } else {
+                    if prompt.receipt.send(Ok(false)).is_err() {
+                        log::debug!("Workspace tool stopped waiting for the prompt receipt");
+                    }
+                    None
+                }
+            } else {
+                None
+            };
 
             let _ = this.update(cx, |this, cx| {
                 this.current_submission = Some(submission_id);
@@ -2629,6 +2803,38 @@ impl ThreadView {
             });
 
             let res = send.await;
+            if matches!(
+                &res,
+                Ok(Some(
+                    SubmissionResponse::Accepted(_) | SubmissionResponse::LegacyCompleted(_)
+                ))
+            ) {
+                if has_receipts && coordinator_generation.is_some() {
+                    cx.update(|_, cx| {
+                        crate::coordinators::accepted(
+                            root_id,
+                            !automatic,
+                            !is_native_command,
+                            coordinator_generation,
+                            cx,
+                        )
+                    })?;
+                }
+            } else if let Some(run) = run {
+                cx.update(|_, cx| {
+                    crate::coordinators::finish(root_id, run, "failed", "Submission rejected", cx)
+                })?;
+            }
+            if let Some(submitted) = submitted {
+                let result = match &res {
+                    Ok(Some(SubmissionResponse::Accepted(_))) => Ok(true),
+                    Ok(_) => Err(anyhow!("The prompt was not accepted")),
+                    Err(error) => Err(anyhow!("{error:#}")),
+                };
+                if submitted.send(result).is_err() {
+                    log::debug!("Zed workspace tool stopped waiting for the submission result");
+                }
+            }
             let turn_time_ms = turn_start_time.elapsed().as_millis();
             drop(_stop_turn);
             if !uses_reported_activity {
@@ -2645,6 +2851,10 @@ impl ThreadView {
                     side = side
                 );
             }
+            let outcome = res
+                .as_ref()
+                .map(Option::is_some)
+                .map_err(|err| anyhow!("{err:#}"));
             this.update(cx, |this, cx| {
                 // Cancellation can return control to the UI before this response settles.
                 if this.current_submission != Some(submission_id)
@@ -2666,18 +2876,35 @@ impl ThreadView {
                     Err(error) => this.handle_thread_error(error, cx),
                 }
             })?;
-            anyhow::Ok(())
-        });
+            Ok(outcome)
+        }});
 
-        cx.spawn(async move |this, cx| {
-            if let Err(err) = task.await {
-                this.update(cx, |this, cx| {
+        cx.spawn_in(window, async move |this, cx| match task.await {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                let outcome = anyhow!("{err:#}");
+                this.update_in(cx, |this, window, cx| {
+                    if let Some(entry) = unsent_entry.take() {
+                        let waiting = queued_by_tool
+                            && crate::coordinators::check_send(root_id, true, None, cx).is_err();
+                        if waiting {
+                            this.message_queue.restore(entry);
+                            this.wait_for_worker_slot(window, cx);
+                        } else {
+                            this.message_queue.restore_after_failed_send(entry);
+                        }
+                        this.sync_queue_flag_to_native_thread(cx);
+                        cx.notify();
+                        if waiting {
+                            return;
+                        }
+                    }
                     this.handle_thread_error(err, cx);
                 })
                 .ok();
+                Err(outcome)
             }
         })
-        .detach();
     }
 
     pub fn interrupt_and_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -2702,7 +2929,7 @@ impl ThreadView {
 
         let message_editor = self.message_editor.clone();
         if self.thread.read(cx).status() == ThreadStatus::Idle {
-            self.send_impl(message_editor, window, cx);
+            self.send_impl(message_editor, window, cx).detach();
             return;
         }
 
@@ -2728,7 +2955,7 @@ impl ThreadView {
             }
 
             this.update_in(cx, |this, window, cx| {
-                this.send_impl(message_editor, window, cx);
+                this.send_impl(message_editor, window, cx).detach();
             })
             .log_err();
         })
@@ -2857,6 +3084,7 @@ impl ThreadView {
     }
 
     pub fn cancel_generation(&mut self, cx: &mut Context<Self>) {
+        crate::coordinators::pause(self.root_thread_id, cx);
         self.thread_retry_status.take();
         self.thread_error.take();
         self.message_queue.pause();
@@ -2979,7 +3207,7 @@ impl ThreadView {
                     })?;
                     Ok(Some((contents, buffers)))
                 });
-                self.send_content(replacement, false, window, cx);
+                self.send_content(replacement, false, window, cx).detach();
                 return;
             }
             None => return,
@@ -3030,7 +3258,7 @@ impl ThreadView {
                     return;
                 }
                 cx.emit(AcpThreadViewEvent::Interacted);
-                thread.send_impl(message_editor, window, cx);
+                thread.send_impl(message_editor, window, cx).detach();
                 thread.activation_focus_handle(cx).focus(window, cx);
             })?;
             anyhow::Ok(())
@@ -3049,7 +3277,7 @@ impl ThreadView {
         let is_idle = self.thread.read(cx).status() == acp_thread::ThreadStatus::Idle;
 
         if is_idle {
-            self.send_impl(message_editor, window, cx);
+            self.send_impl(message_editor, window, cx).detach();
             return;
         }
 
@@ -3110,6 +3338,7 @@ impl ThreadView {
             });
 
         self.message_queue.enqueue(QueueEntry {
+            from_workspace_tool: false,
             id,
             content,
             tracked_buffers,
@@ -3238,6 +3467,35 @@ impl ThreadView {
         true
     }
 
+    pub(super) fn is_first_queued_editor_focused(&self, window: &Window, cx: &App) -> bool {
+        self.message_queue
+            .first()
+            .is_some_and(|entry| entry.editor.focus_handle(cx).is_focused(window))
+    }
+
+    fn wait_for_worker_slot(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.waiting_for_worker_slot = Some(cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_secs(1))
+                .await;
+            this.update_in(cx, |this, window, cx| {
+                if this
+                    .message_queue
+                    .first()
+                    .is_none_or(|entry| !entry.from_workspace_tool)
+                {
+                    return;
+                }
+                if this.is_first_queued_editor_focused(window, cx) {
+                    this.wait_for_worker_slot(window, cx);
+                } else {
+                    this.send_queued_message_after_generation_stopped(false, window, cx);
+                }
+            })
+            .log_err();
+        }));
+    }
+
     pub fn send_queued_message_after_generation_stopped(
         &mut self,
         is_first_editor_focused: bool,
@@ -3247,6 +3505,15 @@ impl ThreadView {
         if self.thread.read(cx).foreground_activity() != ForegroundActivity::Idle
             || self.is_loading_contents
         {
+            return false;
+        }
+        if self
+            .message_queue
+            .auto_send_candidate(is_first_editor_focused)
+            .is_some_and(|entry| entry.from_workspace_tool)
+            && crate::coordinators::check_send(self.root_thread_id, true, None, cx).is_err()
+        {
+            self.wait_for_worker_slot(window, cx);
             return false;
         }
         if let Some(id) = self
@@ -3325,16 +3592,9 @@ impl ThreadView {
         let workspace = self.workspace.clone();
 
         let should_be_following = self.should_be_following;
-        let contents_task = cx.spawn_in(window, async move |this, cx| {
-            if let Err(error) = cancelled.await {
-                this.update(cx, |this, cx| {
-                    this.message_queue.restore_after_failed_send(entry);
-                    this.sync_queue_flag_to_native_thread(cx);
-                    cx.notify();
-                })
-                .log_err();
-                return Err(error);
-            }
+        let contents = (entry.content.clone(), entry.tracked_buffers.clone());
+        let contents_task = cx.spawn_in(window, async move |_, cx| {
+            cancelled.await?;
             if should_be_following {
                 workspace
                     .update_in(cx, |workspace, window, cx| {
@@ -3343,10 +3603,18 @@ impl ThreadView {
                     .ok();
             }
 
-            Ok(Some((entry.content, entry.tracked_buffers)))
+            Ok(Some(contents))
         });
 
-        self.send_content(contents_task, is_native_command, window, cx);
+        self.send_content_with_submission(
+            contents_task,
+            is_native_command,
+            None,
+            Some((entry, source)),
+            window,
+            cx,
+        )
+        .detach();
     }
 
     pub fn move_queued_message_to_main_editor(
@@ -3516,13 +3784,9 @@ impl ThreadView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.title_editor.read(cx).text(cx) == title
-            || ThreadMetadataStore::try_global(cx).is_some_and(|store| {
-                store
-                    .read(cx)
-                    .is_editing_title(self.root_thread_id, &self.title_editor)
-            })
-        {
+        let editor = self.title_editor.read(cx);
+        let text = editor.text(cx);
+        if text == title || (editor.is_focused(window) && text.trim() == title.as_ref()) {
             return;
         }
         self.title_editor_sync_version = self.title_editor.update(cx, |editor, cx| {
@@ -3540,7 +3804,7 @@ impl ThreadView {
     ) {
         match event {
             EditorEvent::BufferEdited => {
-                if self.is_subagent() || !title_editor.read(cx).is_focused(window) {
+                if !title_editor.read(cx).is_focused(window) {
                     return;
                 }
 
@@ -3549,66 +3813,96 @@ impl ThreadView {
                 if version.is_some() && version == self.title_editor_sync_version {
                     return;
                 }
-                self.title_edited = true;
-                if let Some(store) = ThreadMetadataStore::try_global(cx) {
-                    store.update(cx, |store, cx| {
-                        store.edit_title(self.root_thread_id, title_editor, cx);
-                    });
+                self.title_editor_dirty = true;
+                let new_title = title_editor.read(cx).text(cx);
+                if !new_title.trim().is_empty() {
+                    self.apply_renamed_title(new_title.trim().to_owned().into(), window, cx);
                 }
             }
             EditorEvent::Blurred => {
-                let store = ThreadMetadataStore::try_global(cx)
-                    .filter(|store| store.read(cx).entry(self.root_thread_id).is_some());
-                if std::mem::take(&mut self.title_edited) {
-                    let title = if let Some(store) = &store {
-                        store.update(cx, |store, cx| {
-                            store.finish_title_edit(self.root_thread_id, title_editor, cx)
-                        })
-                    } else {
-                        let title = title_editor.read(cx).text(cx);
-                        (!title.is_empty()).then(|| title.into())
-                    };
-                    if let Some(title) = title {
-                        self.sync_renamed_title(title, window, cx);
-                    }
+                let text = title_editor.read(cx).text(cx);
+                let trimmed = text.trim();
+                if std::mem::take(&mut self.title_editor_dirty) && !trimmed.is_empty() {
+                    self.sync_external_title(trimmed.to_owned().into(), window, cx);
                 }
-                if title_editor.read(cx).text(cx).is_empty() {
-                    let title = store
-                        .and_then(|store| store.read(cx).entry(self.root_thread_id)?.title())
-                        .or_else(|| self.thread.read(cx).title())
+                if trimmed.is_empty() {
+                    let title = self
+                        .title(cx)
                         .unwrap_or_else(|| DEFAULT_THREAD_TITLE.into());
                     self.sync_title_editor(title, window, cx);
+                } else if trimmed != text {
+                    self.sync_title_editor(trimmed.to_owned().into(), window, cx);
                 }
             }
             _ => {}
         }
     }
 
-    pub fn sync_renamed_title(&self, title: SharedString, window: &mut Window, cx: &mut App) {
-        if self.is_subagent() {
+    /// Renames the thread, mirroring the editor text and persisting the new
+    /// title. Used by callers outside of the title editor (e.g. the sidebar's
+    /// inline rename) so that they go through the same persistence path as
+    /// the in-thread title editor.
+    pub fn rename(&mut self, title: SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync_title_editor(title.clone(), window, cx);
+        self.apply_renamed_title(title, window, cx);
+    }
+
+    pub fn sync_external_title(&self, title: SharedString, window: &mut Window, cx: &mut App) {
+        let thread = self.thread.read(cx);
+        if self.is_subagent() || thread.project().read(cx).is_via_collab() {
             return;
         }
-        let connection = self.thread.read(cx).connection().clone();
-        if self.as_native_thread(cx).is_none()
-            && let Some(store) = ThreadMetadataStore::try_global(cx)
-            && store.read(cx).entry(self.root_thread_id).is_some()
-        {
-            store
-                .update(cx, |store, cx| {
-                    store.sync_session_title(
-                        self.root_thread_id,
-                        self.session_id.clone(),
-                        title,
-                        std::future::ready(Ok(AgentConnectedState { connection })),
-                        cx,
-                    )
+        let Some(store) = ThreadMetadataStore::try_global(cx) else {
+            return;
+        };
+        let state = crate::agent_connection_store::AgentConnectedState {
+            connection: thread.connection().clone(),
+        };
+        let session_id = thread.session_id().clone();
+        store
+            .update(cx, |store, cx| {
+                store.sync_session_title(
+                    self.root_thread_id,
+                    session_id,
+                    title,
+                    std::future::ready(Ok(state)),
+                    cx,
+                )
+            })
+            .detach_and_notify_err(self.workspace.clone(), window, cx);
+    }
+
+    fn apply_renamed_title(
+        &mut self,
+        title: SharedString,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let save = ThreadMetadataStore::try_global(cx)
+            .filter(|_| {
+                !self.is_subagent() && !self.thread.read(cx).project().read(cx).is_via_collab()
+            })
+            .map(|store| {
+                store.update(cx, |store, cx| {
+                    store.set_title_override(self.root_thread_id, title.clone(), cx)
                 })
-                .detach_and_notify_err(self.workspace.clone(), window, cx);
-        } else {
-            self.thread
-                .update(cx, |thread, cx| thread.set_title(title, cx))
-                .detach_and_notify_err(self.workspace.clone(), window, cx);
-        }
+            });
+        let thread = self.thread.clone();
+        cx.spawn(async move |_, cx| {
+            if let Some(save) = save {
+                save.await?;
+            }
+            let rename = thread.update(cx, |thread, cx| {
+                thread
+                    .can_set_title(cx)
+                    .then(|| thread.set_title(title, cx))
+            });
+            if let Some(rename) = rename {
+                rename.await?;
+            }
+            anyhow::Ok(())
+        })
+        .detach_and_notify_err(self.workspace.clone(), window, cx);
     }
 
     pub fn cancel_editing(&mut self, _: &ClickEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -5796,6 +6090,44 @@ impl ThreadView {
         )
     }
 
+    /// Returns None while the agent's model list is still loading.
+    pub fn render_modal_model_and_thinking_controls(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<[Option<AnyElement>; 2]> {
+        if let Some(options) = &self.config_options_view {
+            use acp_v2::SessionConfigOptionCategory::{Model, ThoughtLevel};
+
+            Some([Model, ThoughtLevel].map(|category| {
+                options
+                    .read(cx)
+                    .selector_for_category(category, cx)
+                    .map(|selector| {
+                        selector.update(cx, |selector, cx| {
+                            selector.render_selector(true, window, cx)
+                        })
+                    })
+            }))
+        } else {
+            if self
+                .model_selector
+                .as_ref()
+                .is_some_and(|selector| selector.read(cx).is_loading(cx))
+            {
+                return None;
+            }
+            Some([
+                self.model_selector.as_ref().map(|selector| {
+                    selector.update(cx, |selector, cx| {
+                        selector.render_selector(true, window, cx)
+                    })
+                }),
+                self.render_thinking_control(true, cx),
+            ])
+        }
+    }
+
     pub(crate) fn render_message_editor(
         &mut self,
         window: &mut Window,
@@ -5937,7 +6269,7 @@ impl ThreadView {
                                             .children(config_view.read(cx).response_controls(cx)),
                                         None => this
                                             .children(self.render_fast_mode_control(cx))
-                                            .children(self.render_thinking_control(cx)),
+                                            .children(self.render_thinking_control(false, cx)),
                                     }),
                             )
                             .child(
@@ -6839,7 +7171,11 @@ impl ThreadView {
         Some((provider_id, model_id, confirmation))
     }
 
-    fn render_thinking_control(&self, cx: &mut Context<Self>) -> Option<AnyElement> {
+    fn render_thinking_control(
+        &self,
+        in_modal: bool,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
         let thread = self.as_native_thread(cx)?.read(cx);
         let model = thread.model()?;
 
@@ -6864,8 +7200,17 @@ impl ThreadView {
                 return None;
             }
             return Some(
-                self.render_effort_selector(effort_levels, selected_effort, true, cx)
-                    .into_any_element(),
+                self.render_effort_selector(
+                    effort_levels,
+                    selected_effort,
+                    if in_modal {
+                        EffortSelectorStyle::Modal
+                    } else {
+                        EffortSelectorStyle::Standalone
+                    },
+                    cx,
+                )
+                .into_any_element(),
             );
         }
 
@@ -6890,6 +7235,7 @@ impl ThreadView {
         let focus_handle = self.message_editor.focus_handle(cx);
 
         let thinking_toggle = IconButton::new("thinking-mode", icon)
+            .when(in_modal, |button| button.style(ButtonStyle::Outlined).size(ButtonSize::Medium).when(supports_disabling_thinking, |button| button.tab_index(0_isize)))
             .icon_size(IconSize::Small)
             .icon_color(color)
             .map(|this| {
@@ -6933,7 +7279,26 @@ impl ThreadView {
         }
 
         let left_btn = thinking_toggle;
-        let right_btn = self.render_effort_selector(effort_levels, selected_effort, false, cx);
+        let right_btn = self.render_effort_selector(
+            effort_levels,
+            selected_effort,
+            if in_modal {
+                EffortSelectorStyle::Modal
+            } else {
+                EffortSelectorStyle::Split
+            },
+            cx,
+        );
+
+        if in_modal {
+            return Some(
+                h_flex()
+                    .gap_1()
+                    .child(left_btn)
+                    .child(right_btn)
+                    .into_any_element(),
+            );
+        }
 
         Some(
             SplitButton::new(left_btn, right_btn.into_any_element())
@@ -6946,7 +7311,7 @@ impl ThreadView {
         &self,
         supported_effort_levels: Vec<LanguageModelEffortLevel>,
         selected_effort: Option<String>,
-        standalone: bool,
+        style: EffortSelectorStyle,
         cx: &Context<Self>,
     ) -> impl IntoElement {
         let weak_self = cx.weak_entity();
@@ -7006,62 +7371,68 @@ impl ThreadView {
             }
         });
 
-        let trigger = thinking_effort_trigger(
-            "effort-selector-trigger",
-            label,
-            self.thinking_effort_menu_handle.is_deployed(),
-            standalone,
-        );
+        let menu = PopoverMenu::new("effort-selector");
+        let id = "effort-selector-trigger";
+        let menu = match style {
+            EffortSelectorStyle::Modal => menu.trigger_with_tooltip(
+                crate::ui::modal_dropdown_button(id, label, &self.thinking_effort_menu_handle)
+                    .aria_label("Thinking effort"),
+                tooltip,
+            ),
+            _ => menu.trigger_with_tooltip(
+                thinking_effort_trigger(
+                    id,
+                    label,
+                    self.thinking_effort_menu_handle.is_deployed(),
+                    matches!(style, EffortSelectorStyle::Standalone),
+                ),
+                tooltip,
+            ),
+        };
 
-        PopoverMenu::new("effort-selector")
-            .trigger_with_tooltip(trigger, tooltip)
-            .menu(move |window, cx| {
-                Some(ContextMenu::build(window, cx, |mut menu, _window, _cx| {
-                    menu = menu.header("Change Thinking Effort");
+        menu.menu(move |window, cx| {
+            Some(ContextMenu::build(window, cx, |mut menu, _window, _cx| {
+                menu = menu.header("Change Thinking Effort");
 
-                    for effort_level in supported_effort_levels.clone() {
-                        let is_selected = selected
-                            .as_ref()
-                            .is_some_and(|selected| selected.value == effort_level.value);
-                        let entry = ContextMenuEntry::new(effort_level.name)
-                            .toggleable(IconPosition::End, is_selected);
+                for effort_level in supported_effort_levels.clone() {
+                    let is_selected = selected
+                        .as_ref()
+                        .is_some_and(|selected| selected.value == effort_level.value);
+                    let entry = ContextMenuEntry::new(effort_level.name)
+                        .toggleable(IconPosition::End, is_selected);
 
-                        let pick_effort = |thread_only: Option<bool>| {
-                            let effort = effort_level.value.clone();
-                            let weak_self = weak_self.clone();
-                            move |window: &mut Window, cx: &mut App| {
-                                let effort = effort.to_string();
-                                // A click has no secondary confirm of its own, so
-                                // it goes by the same modifier a picker row does.
-                                let thread_only =
-                                    thread_only.unwrap_or_else(|| window.modifiers().secondary(cx));
-                                weak_self
-                                    .update(cx, |this, cx| {
-                                        this.pick_native_agent_thinking_effort(
-                                            effort,
-                                            thread_only,
-                                            cx,
-                                        );
-                                    })
-                                    .ok();
-                            }
-                        };
-                        menu.push_item(
-                            entry
-                                .handler(pick_effort(None))
-                                .secondary_handler(pick_effort(Some(true))),
-                        );
-                    }
+                    let pick_effort = |thread_only: Option<bool>| {
+                        let effort = effort_level.value.clone();
+                        let weak_self = weak_self.clone();
+                        move |window: &mut Window, cx: &mut App| {
+                            let effort = effort.to_string();
+                            // A click has no secondary confirm of its own, so
+                            // it goes by the same modifier a picker row does.
+                            let thread_only =
+                                thread_only.unwrap_or_else(|| window.modifiers().secondary(cx));
+                            weak_self
+                                .update(cx, |this, cx| {
+                                    this.pick_native_agent_thinking_effort(effort, thread_only, cx);
+                                })
+                                .ok();
+                        }
+                    };
+                    menu.push_item(
+                        entry
+                            .handler(pick_effort(None))
+                            .secondary_handler(pick_effort(Some(true))),
+                    );
+                }
 
-                    menu
-                }))
-            })
-            .with_handle(self.thinking_effort_menu_handle.clone())
-            .offset(gpui::Point {
-                x: px(0.0),
-                y: px(-2.0),
-            })
-            .anchor(gpui::Anchor::BottomLeft)
+                menu
+            }))
+        })
+        .with_handle(self.thinking_effort_menu_handle.clone())
+        .offset(gpui::Point {
+            x: px(0.0),
+            y: px(-2.0),
+        })
+        .anchor(gpui::Anchor::BottomLeft)
     }
 
     fn render_send_button(&self, cx: &mut Context<Self>) -> AnyElement {
@@ -9002,8 +9373,8 @@ impl ThreadView {
         cx: &mut App,
     ) -> Task<Result<()>> {
         let thread = self.thread.read(cx);
-        let thread_title = thread
-            .title()
+        let thread_title = self
+            .title(cx)
             .unwrap_or_else(|| DEFAULT_THREAD_TITLE.into())
             .to_string();
         let markdown = thread.to_markdown(cx);

@@ -113,6 +113,10 @@ impl Connection {
                 let migration =
                     sqlformat::format(migration, &sqlformat::QueryParams::None, Default::default());
                 if let Some((_, _, completed_migration)) = completed_migrations.get(index) {
+                    // `sqlformat` is not idempotent, so reformatting text it stored can change it.
+                    if *completed_migration == migration {
+                        continue;
+                    }
                     // Reformat completed migrations with the current `sqlformat` version, so that past migrations stored
                     // conform to the new formatting rules.
                     let completed_migration = sqlformat::format(
@@ -427,6 +431,25 @@ mod test {
         ] {
             assert!(!is_additive_migration(migration), "{migration}");
         }
+    }
+
+    #[test]
+    fn test_migration_with_unstable_formatting_is_accepted_on_rerun() {
+        let connection = Connection::open_memory(Some(
+            "migration_with_unstable_formatting_is_accepted_on_rerun",
+        ));
+        // `sqlformat` wraps this `coalesce` call only when formatting its own output.
+        let migrations = &[
+            "CREATE TABLE test (configuration TEXT, project_name TEXT)",
+            "UPDATE test SET project_name=coalesce(json_extract(configuration,'$.project_name'),'')",
+        ];
+
+        connection
+            .migrate("test", migrations, &mut disallow_migration_change)
+            .unwrap();
+        connection
+            .migrate("test", migrations, &mut disallow_migration_change)
+            .unwrap();
     }
 
     #[test]

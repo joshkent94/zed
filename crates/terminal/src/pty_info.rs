@@ -1,6 +1,9 @@
 use gpui::{Context, Task};
 use parking_lot::{MappedRwLockReadGuard, Mutex, RwLock, RwLockReadGuard};
-use std::{path::PathBuf, sync::Arc};
+use std::{
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 
 #[cfg(target_os = "windows")]
 use windows::Win32::{Foundation::HANDLE, System::Threading::GetProcessId};
@@ -139,6 +142,38 @@ impl PtyProcessInfo {
         system.refresh_processes_specifics(ProcessesToUpdate::Some(pids), true, self.refresh_kind);
         drop(system);
         RwLockReadGuard::try_map(self.system.read(), |system| system.process(pid)).ok()
+    }
+
+    /// Whether `shell` is waiting at its prompt with no foreground or background children.
+    pub(crate) fn is_idle_shell(&self, shell: &str) -> bool {
+        let Some(foreground) = self.pid_getter.pid() else {
+            return false;
+        };
+        let mut system = System::new();
+        system.refresh_processes_specifics(
+            ProcessesToUpdate::All,
+            true,
+            ProcessRefreshKind::nothing().without_tasks(),
+        );
+        let named = |pid: Pid, name: &str| {
+            system.process(pid).is_some_and(|process| {
+                Path::new(process.name()).file_stem() == Path::new(name).file_stem()
+            })
+        };
+        let child = self.pid_getter.fallback_pid();
+        // macOS starts login shells through `login`, so the shell is its child.
+        let is_shell = foreground == child
+            || (cfg!(target_os = "macos")
+                && named(child, "login")
+                && system
+                    .process(foreground)
+                    .is_some_and(|process| process.parent() == Some(child)));
+        is_shell
+            && named(foreground, shell)
+            && !system
+                .processes()
+                .values()
+                .any(|process| process.parent() == Some(foreground))
     }
 
     fn get_child(&self) -> Option<MappedRwLockReadGuard<'_, Process>> {

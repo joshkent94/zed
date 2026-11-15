@@ -361,4 +361,45 @@ mod tests {
         assert_eq!(status.signal(), Some(9));
         drop(stdin);
     }
+
+    #[cfg(unix)]
+    #[gpui::test]
+    async fn shared_runtime_child_guard_kills_commands_in_their_own_process_group(
+        cx: &mut TestAppContext,
+    ) {
+        use futures::{AsyncBufReadExt as _, StreamExt as _};
+
+        cx.executor().allow_parking();
+        let mut command = std::process::Command::new("bash");
+        command.args(["-c", "set -m; sleep 30 & echo $!; wait"]);
+        let child = util::process::Child::spawn(
+            command,
+            std::process::Stdio::null(),
+            std::process::Stdio::piped(),
+            std::process::Stdio::null(),
+        )
+        .expect("spawn agent");
+        let mut child = crate::acp::transport::OwnedChild(child);
+        let stdout = child.0.stdout.take().expect("agent stdout");
+        let mut lines = futures::io::BufReader::new(stdout).lines();
+        let command_pid = lines
+            .next()
+            .await
+            .expect("command pid")
+            .expect("read command pid")
+            .parse::<libc::pid_t>()
+            .expect("parse command pid");
+        assert_eq!(unsafe { libc::getpgid(command_pid) }, command_pid);
+
+        drop(child);
+        // Real time, because the test clock doesn't advance while a process runs.
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while unsafe { libc::killpg(command_pid, 0) } == 0 {
+            if std::time::Instant::now() > deadline {
+                unsafe { libc::killpg(command_pid, libc::SIGKILL) };
+                panic!("command survived its agent");
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
 }

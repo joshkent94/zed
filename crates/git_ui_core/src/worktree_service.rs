@@ -125,6 +125,9 @@ pub fn worktree_create_targets(
 /// open files, agent panel draft) is inherited by the destination.
 enum WorktreeOperation {
     Create,
+    CreateForThread(std::sync::Weak<workspace::PendingWorktreeThread>),
+    CreateInBackground,
+    Automation(AutomationWorktree),
     Switch,
 }
 
@@ -275,8 +278,7 @@ impl Render for WorktreeFetchFailedToast {
                                 window,
                                 focused_dock,
                                 RemoteBranchFetchMode::UseLocal,
-                                // User-initiated retry of a foreground create.
-                                true,
+                                WorktreeOperation::Create,
                                 cx,
                             );
                             task.detach_and_log_err(cx);
@@ -701,11 +703,43 @@ pub fn handle_create_worktree(
         window,
         fallback_focused_dock,
         RemoteBranchFetchMode::Fetch,
-        // The user explicitly asked to create a worktree, so foreground it.
-        true,
+        WorktreeOperation::Create,
         cx,
     );
     task.detach_and_log_err(cx);
+}
+
+/// One automation start can retry opening its checkout after Git has already created it.
+#[derive(Default, Clone)]
+pub struct AutomationWorktree(Arc<std::sync::OnceLock<CheckoutDirectories>>);
+
+#[derive(Clone)]
+struct CheckoutDirectories {
+    paths: Vec<PathBuf>,
+    remapping: Vec<(PathBuf, PathBuf)>,
+}
+
+impl AutomationWorktree {
+    pub fn open(
+        &self,
+        workspace: &mut Workspace,
+        branch_target: NewWorktreeBranchTarget,
+        window: &mut Window,
+        cx: &mut Context<Workspace>,
+    ) -> Task<anyhow::Result<CreatedWorktreeWorkspace>> {
+        create_worktree_workspace_inner(
+            workspace,
+            &zed_actions::CreateWorktree {
+                worktree_name: None,
+                branch_target,
+            },
+            window,
+            None,
+            RemoteBranchFetchMode::Fetch,
+            WorktreeOperation::Automation(self.clone()),
+            cx,
+        )
+    }
 }
 
 /// Outcome of [`create_worktree_workspace`].
@@ -718,6 +752,25 @@ pub struct CreatedWorktreeWorkspace {
     /// that care — like the `create_thread` agent tool — can use this to warn
     /// that the result may not reflect every source worktree's state.
     pub consolidated_worktrees: bool,
+    /// `(old_work_dir, new_worktree_path)` pairs, for use with [`remap_worktree_path`].
+    pub path_remapping: Vec<(PathBuf, PathBuf)>,
+}
+
+/// Maps a path under a source work directory to the same path in its new worktree.
+pub fn remap_worktree_path(
+    original_path: &Path,
+    path_remapping: &[(PathBuf, PathBuf)],
+) -> Option<PathBuf> {
+    path_remapping
+        .iter()
+        .filter_map(|(old_root, new_root)| {
+            original_path
+                .strip_prefix(old_root)
+                .ok()
+                .map(|relative| (old_root.components().count(), new_root.join(relative)))
+        })
+        .max_by_key(|(depth, _)| *depth)
+        .map(|(_, remapped_path)| remapped_path)
 }
 
 /// Same as [`handle_create_worktree`], but returns a `Task` that resolves to
@@ -749,8 +802,31 @@ pub fn create_worktree_workspace(
         window,
         fallback_focused_dock,
         RemoteBranchFetchMode::Fetch,
-        // Agent-created worktree workspaces open in the background.
-        false,
+        WorktreeOperation::CreateInBackground,
+        cx,
+    )
+}
+
+/// Same as [`create_worktree_workspace`], but the new workspace is activated and
+/// inherits the source workspace's layout, like [`handle_create_worktree`].
+pub fn create_worktree_workspace_and_activate(
+    workspace: &mut Workspace,
+    action: &zed_actions::CreateWorktree,
+    window: &mut gpui::Window,
+    fallback_focused_dock: Option<DockPosition>,
+    pending_thread: Option<&Arc<workspace::PendingWorktreeThread>>,
+    cx: &mut gpui::Context<Workspace>,
+) -> Task<anyhow::Result<CreatedWorktreeWorkspace>> {
+    create_worktree_workspace_inner(
+        workspace,
+        action,
+        window,
+        fallback_focused_dock,
+        RemoteBranchFetchMode::Fetch,
+        match pending_thread {
+            Some(thread) => WorktreeOperation::CreateForThread(Arc::downgrade(thread)),
+            None => WorktreeOperation::Create,
+        },
         cx,
     )
 }
@@ -761,7 +837,7 @@ fn create_worktree_workspace_inner(
     window: &mut gpui::Window,
     fallback_focused_dock: Option<DockPosition>,
     remote_branch_fetch_mode: RemoteBranchFetchMode,
-    activate: bool,
+    operation: WorktreeOperation,
     cx: &mut gpui::Context<Workspace>,
 ) -> Task<anyhow::Result<CreatedWorktreeWorkspace>> {
     let project = workspace.project().clone();
@@ -825,12 +901,18 @@ fn create_worktree_workspace_inner(
 
     let worktree_name = action.worktree_name.clone();
     let branch_target = action.branch_target.clone();
+    let unattended = matches!(operation, WorktreeOperation::Automation(_));
     let fetch_askpass_delegates = if remote_branch_fetch_mode.should_fetch() {
         remote_branch_to_fetch(&branch_target)
             .map(|(remote_name, _branch_name)| {
                 git_repos
                     .iter()
                     .map(|_| {
+                        if unattended {
+                            return AskPassDelegate::new(&mut cx.to_async(), |_, sender, _| {
+                                drop(sender)
+                            });
+                        }
                         create_worktree_askpass_delegate(
                             workspace_handle.clone(),
                             format!("git fetch {remote_name}"),
@@ -864,7 +946,7 @@ fn create_worktree_workspace_inner(
             workspace_handle.clone(),
             window_handle,
             remote_connection_options,
-            activate,
+            operation,
             &mut cx,
         )
         .await;
@@ -874,6 +956,9 @@ fn create_worktree_workspace_inner(
             workspace_handle
                 .update(cx, |workspace, cx| {
                     workspace.set_active_worktree_creation(None, false, cx);
+                    if unattended {
+                        return;
+                    }
                     if let Some(fetch_error) = err.downcast_ref::<WorktreeFetchError>() {
                         let toast = cx.new(|cx| {
                             WorktreeFetchFailedToast::new(
@@ -978,9 +1063,75 @@ async fn do_create_worktree(
     workspace: WeakEntity<Workspace>,
     window_handle: Option<gpui::WindowHandle<MultiWorkspace>>,
     remote_connection_options: Option<RemoteConnectionOptions>,
-    activate: bool,
+    operation: WorktreeOperation,
     cx: &mut AsyncWindowContext,
 ) -> anyhow::Result<CreatedWorktreeWorkspace> {
+    let saved = match &operation {
+        WorktreeOperation::Automation(run) => Some(&run.0),
+        _ => None,
+    };
+    let directories = if let Some(directories) = saved.and_then(|saved| saved.get()) {
+        directories.clone()
+    } else {
+        let directories = create_checkout_directories(
+            git_repos,
+            worktree_name,
+            branch_target,
+            fetch_askpass_delegates,
+            remote_branch_fetch_mode,
+            remote_connection_options.as_ref(),
+            cx,
+        )
+        .await?;
+        if let Some(saved) = saved {
+            saved.get_or_init(|| directories.clone());
+        }
+        directories
+    };
+    let CheckoutDirectories {
+        paths: created_paths,
+        remapping: path_remapping,
+    } = directories;
+    // `path_remapping` has one entry per source git repo, while `created_paths`
+    // has one per *unique* target worktree. When the former is larger, two or
+    // more source repos were linked worktrees of the same underlying
+    // repository and `start_worktree_creations` consolidated them.
+    let consolidated_worktrees = path_remapping.len() > created_paths.len();
+
+    let mut all_paths = created_paths;
+    let has_non_git = !non_git_paths.is_empty();
+    all_paths.extend(non_git_paths.iter().cloned());
+
+    let workspace = open_worktree_workspace(
+        all_paths,
+        path_remapping.clone(),
+        non_git_paths,
+        has_non_git,
+        previous_state,
+        workspace,
+        window_handle,
+        remote_connection_options,
+        operation,
+        cx,
+    )
+    .await?;
+
+    Ok(CreatedWorktreeWorkspace {
+        workspace,
+        consolidated_worktrees,
+        path_remapping,
+    })
+}
+
+async fn create_checkout_directories(
+    git_repos: Vec<Entity<Repository>>,
+    worktree_name: Option<String>,
+    branch_target: NewWorktreeBranchTarget,
+    fetch_askpass_delegates: Vec<AskPassDelegate>,
+    remote_branch_fetch_mode: RemoteBranchFetchMode,
+    remote_connection_options: Option<&RemoteConnectionOptions>,
+    cx: &mut AsyncWindowContext,
+) -> anyhow::Result<CheckoutDirectories> {
     // List existing worktrees from all repos to detect name collisions
     let worktree_receivers: Vec<_> = cx.update(|_, cx| {
         git_repos
@@ -1074,40 +1225,15 @@ async fn do_create_worktree(
         crate::created_worktrees::record_created_worktree_for_repo(
             &repo,
             &path,
-            remote_connection_options.as_ref(),
+            remote_connection_options,
             cx,
         )
         .await;
     }
 
-    // `path_remapping` has one entry per source git repo, while `created_paths`
-    // has one per *unique* target worktree. When the former is larger, two or
-    // more source repos were linked worktrees of the same underlying
-    // repository and `start_worktree_creations` consolidated them.
-    let consolidated_worktrees = path_remapping.len() > created_paths.len();
-
-    let mut all_paths = created_paths;
-    let has_non_git = !non_git_paths.is_empty();
-    all_paths.extend(non_git_paths.iter().cloned());
-
-    let workspace = open_worktree_workspace(
-        all_paths,
-        path_remapping,
-        non_git_paths,
-        has_non_git,
-        previous_state,
-        workspace,
-        window_handle,
-        remote_connection_options,
-        WorktreeOperation::Create,
-        activate,
-        cx,
-    )
-    .await?;
-
-    Ok(CreatedWorktreeWorkspace {
-        workspace,
-        consolidated_worktrees,
+    Ok(CheckoutDirectories {
+        paths: created_paths,
+        remapping: path_remapping,
     })
 }
 
@@ -1148,8 +1274,6 @@ async fn do_switch_worktree(
         window_handle,
         remote_connection_options,
         WorktreeOperation::Switch,
-        // Switching is always an explicit, foreground user action.
-        true,
         cx,
     )
     .await
@@ -1168,7 +1292,6 @@ async fn open_worktree_workspace(
     window_handle: Option<gpui::WindowHandle<MultiWorkspace>>,
     remote_connection_options: Option<RemoteConnectionOptions>,
     operation: WorktreeOperation,
-    activate: bool,
     cx: &mut AsyncWindowContext,
 ) -> anyhow::Result<Entity<Workspace>> {
     let window_handle = window_handle
@@ -1176,20 +1299,14 @@ async fn open_worktree_workspace(
 
     let focused_dock = previous_state.focused_dock;
 
-    let is_creating_new_worktree = matches!(operation, WorktreeOperation::Create);
-
-    // When `activate` is false the new workspace is opened in the background
-    // (e.g. the agent's `create_thread` tool), so it should be a clean
-    // checkout rather than inheriting the source workspace's open files and
-    // dock layout. The state transfer only applies when we're foregrounding
-    // a freshly-created worktree for the user.
+    let is_creating_new_worktree = !matches!(operation, WorktreeOperation::Switch);
+    let unattended = matches!(operation, WorktreeOperation::Automation(_));
+    let activate = !unattended && !matches!(operation, WorktreeOperation::CreateInBackground);
     let transfer_state = is_creating_new_worktree && activate;
-
-    let source_for_transfer = if transfer_state {
-        Some(workspace.clone())
-    } else {
-        None
-    };
+    // The modal supplies the destination's thread, including its agent and prompt.
+    // Passing a source workspace here would also copy the source panel's draft.
+    let source_for_transfer =
+        matches!(operation, WorktreeOperation::Create).then(|| workspace.clone());
 
     let (workspace_task, modal_workspace) =
         window_handle.update(cx, |multi_workspace, window, cx| {
@@ -1197,18 +1314,21 @@ async fn open_worktree_workspace(
             let active_workspace = multi_workspace.workspace().clone();
             let modal_workspace = active_workspace.clone();
 
-            let init: Option<
-                Box<
-                    dyn FnOnce(&mut Workspace, &mut gpui::Window, &mut gpui::Context<Workspace>)
-                        + Send,
-                >,
-            > = if transfer_state {
-                let dock_structure = previous_state.dock_structure;
+            let init: Option<workspace::WorkspaceInitializer> = if transfer_state {
+                // Remote workspaces restore their own dock layout.
+                let dock_structure = remote_connection_options
+                    .is_none()
+                    .then_some(previous_state.dock_structure);
                 Some(Box::new(
                     move |workspace: &mut Workspace,
                           window: &mut gpui::Window,
                           cx: &mut gpui::Context<Workspace>| {
-                        workspace.set_dock_structure(dock_structure, window, cx);
+                        if let WorktreeOperation::CreateForThread(thread) = operation {
+                            workspace.pending_worktree_thread = thread;
+                        }
+                        if let Some(dock_structure) = dock_structure {
+                            workspace.set_dock_structure(dock_structure, window, cx);
+                        }
                     },
                 ))
             } else {
@@ -1220,6 +1340,9 @@ async fn open_worktree_workspace(
                 remote_connection_options,
                 None,
                 move |connection_options, window, cx| {
+                    if unattended {
+                        return remote_connection::connect_reusing_pool(connection_options, cx);
+                    }
                     remote_connection::connect_with_modal(
                         &active_workspace,
                         connection_options,
@@ -1237,7 +1360,9 @@ async fn open_worktree_workspace(
         })?;
 
     let result = workspace_task.await;
-    remote_connection::dismiss_connection_modal(&modal_workspace, cx);
+    if !unattended {
+        remote_connection::dismiss_connection_modal(&modal_workspace, cx);
+    }
     let new_workspace = result?;
 
     let panels_task = new_workspace.update(cx, |workspace, _cx| workspace.take_panels_task());
@@ -1290,16 +1415,9 @@ async fn open_worktree_workspace(
 
                 // Remap every previously-open file path into the new worktree.
                 let remap_path = |original_path: PathBuf| -> Option<PathBuf> {
-                    let best_match = path_remapping
-                        .iter()
-                        .filter_map(|(old_root, new_root)| {
-                            original_path.strip_prefix(old_root).ok().map(|relative| {
-                                (old_root.components().count(), new_root.join(relative))
-                            })
-                        })
-                        .max_by_key(|(depth, _)| *depth);
-
-                    if let Some((_, remapped_path)) = best_match {
+                    if let Some(remapped_path) =
+                        remap_worktree_path(&original_path, &path_remapping)
+                    {
                         return Some(remapped_path);
                     }
 

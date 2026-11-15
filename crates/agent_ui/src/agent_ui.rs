@@ -7,6 +7,7 @@ mod completion_provider;
 mod config_options;
 mod context_server_configuration;
 pub(crate) mod conversation_view;
+pub mod coordinators;
 mod diagnostics;
 pub mod draft_prompt_store;
 mod entry_view_state;
@@ -67,14 +68,17 @@ use workspace::Workspace;
 use crate::agent_configuration::ManageProfilesModal;
 pub use crate::agent_connection_store::{ActiveAcpConnection, AgentConnectionStore};
 pub use crate::agent_panel::{
-    AgentPanel, AgentPanelEvent, AgentPanelTerminalInfo, TerminalId, ThreadTitleRegenerationResult,
+    AgentPanel, AgentPanelEvent, AgentPanelTerminalInfo, ProjectError, TerminalId,
+    ThreadTitleRegenerationResult,
 };
 use crate::agent_registry_ui::AgentRegistryPage;
-pub use crate::message_editor::MessageEditorEvent;
+pub use crate::message_editor::{MessageEditor, MessageEditorEvent, remap_mention_paths};
 pub use crate::thread_metadata_store::ThreadId;
 pub use agent_diff::{AgentDiffPane, AgentDiffToolbar};
 pub use conversation_view::open_markdown_in_workspace;
-pub use conversation_view::{ConversationView, StateChange};
+pub use conversation_view::{
+    ConversationView, PreparedThreadSettings, SavedThreadSettings, StateChange,
+};
 pub use external_source_prompt::ExternalSourcePrompt;
 pub(crate) use mode_selector::ModeSelector;
 pub(crate) use model_selector::ModelSelector;
@@ -261,6 +265,7 @@ pub enum AgentThreadSource {
     AgentPanel,
     GitPanel,
     Sidebar,
+    ThreadModal,
 }
 
 impl AgentThreadSource {
@@ -268,7 +273,7 @@ impl AgentThreadSource {
         match self {
             Self::AgentPanel => "agent_panel",
             Self::GitPanel => "git_panel",
-            Self::Sidebar => "sidebar",
+            Self::Sidebar | Self::ThreadModal => "sidebar",
         }
     }
 }
@@ -468,6 +473,18 @@ pub struct NewExternalAgentThread {
     #[serde(deserialize_with = "deserialize_external_agent_id")]
     agent: AgentId,
 }
+
+/// Opens a dialog to choose an agent, project, worktree, and optional first message for a new thread.
+#[derive(Default, Clone, PartialEq, Deserialize, JsonSchema, Action)]
+#[action(namespace = agent)]
+#[serde(deny_unknown_fields)]
+pub struct NewThreadWithPrompt;
+
+/// Opens the dialog for creating a scheduled agent thread.
+#[derive(Default, Clone, PartialEq, Deserialize, JsonSchema, Action)]
+#[action(namespace = agent)]
+#[serde(deny_unknown_fields)]
+pub struct NewAutomation;
 
 fn deserialize_external_agent_id<'de, D>(deserializer: D) -> Result<AgentId, D::Error>
 where
@@ -679,6 +696,7 @@ pub fn init(
     agent_panel::init(cx);
     context_server_configuration::init(language_registry, fs.clone(), cx);
     thread_metadata_store::init(cx);
+    crate::coordinators::init(cx);
     terminal_thread_metadata_store::init(cx);
 
     cx.observe_new(|workspace: &mut Workspace, _window, _cx| {
@@ -1162,6 +1180,7 @@ mod tests {
             thread_summary_model: None,
             compaction_model: None,
             favorite_models: vec![],
+            external_agent_hidden_models: Default::default(),
             default_profile: AgentProfileId::default(),
             profiles: Default::default(),
             notify_when_agent_waiting: NotifyWhenAgentWaiting::default(),

@@ -414,7 +414,11 @@ impl ThreadsArchiveView {
         });
     }
 
-    fn archive_thread(&mut self, thread_id: ThreadId, cx: &mut Context<Self>) {
+    fn archive_thread(&mut self, thread_id: ThreadId, window: &mut Window, cx: &mut Context<Self>) {
+        if crate::coordinators::managed(thread_id, cx) {
+            crate::coordinators::request_archive(thread_id, window, cx);
+            return;
+        }
         self.preserve_selection_on_next_update = true;
         ThreadMetadataStore::global(cx).update(cx, |store, cx| store.archive(thread_id, None, cx));
     }
@@ -434,7 +438,7 @@ impl ThreadsArchiveView {
             return;
         }
 
-        self.archive_thread(thread.thread_id, cx);
+        self.archive_thread(thread.thread_id, _window, cx);
     }
 
     fn unarchive_thread(
@@ -447,7 +451,7 @@ impl ThreadsArchiveView {
             return;
         }
 
-        if thread.folder_paths().is_empty() {
+        if thread.folder_paths().is_empty() && !thread.is_projectless() {
             self.show_project_picker_for_thread(thread, window, cx);
             return;
         }
@@ -615,8 +619,7 @@ impl ThreadsArchiveView {
                 highlight_positions,
             } => {
                 let id = SharedString::from(format!("archive-entry-{}", ix));
-                let color = cx.theme().colors();
-                let button_hover_bg = color.element_background;
+                let button_hover_bg = ui::sidebar_action_hover_background(cx);
 
                 let is_focused = self.selection == Some(ix);
                 let is_hovered = self.hovered_index == Some(ix);
@@ -659,7 +662,6 @@ impl ThreadsArchiveView {
                 let archived_color = Color::Custom(cx.theme().colors().icon_muted.opacity(0.6));
 
                 let base = ThreadItem::new(id, thread.display_title())
-                    .base_bg(cx.theme().colors().panel_background)
                     .icon(icon)
                     .when(is_archived, |this| {
                         this.archived(true)
@@ -764,8 +766,8 @@ impl ThreadsArchiveView {
                             })
                             .on_click({
                                 let thread_id = thread.thread_id;
-                                cx.listener(move |this, _, _, cx| {
-                                    this.archive_thread(thread_id, cx);
+                                cx.listener(move |this, _, window, cx| {
+                                    this.archive_thread(thread_id, window, cx);
                                     cx.stop_propagation();
                                 })
                             }),
