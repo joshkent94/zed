@@ -3048,6 +3048,34 @@ impl Window {
         }
     }
 
+    /// Move to the next tab stop within a container, wrapping at its last stop.
+    pub fn focus_next_within(&mut self, container: &FocusHandle, cx: &mut App) {
+        let tree = &self.rendered_frame.dispatch_tree;
+        let next = self
+            .rendered_frame
+            .tab_stops
+            .forward(self.focus.as_ref())
+            .find(|handle| tree.focus_contains(container.id, handle.id))
+            .cloned();
+        if let Some(next) = next {
+            self.focus(&next, cx);
+        }
+    }
+
+    /// Move to the previous tab stop within a container, wrapping at its first stop.
+    pub fn focus_prev_within(&mut self, container: &FocusHandle, cx: &mut App) {
+        let tree = &self.rendered_frame.dispatch_tree;
+        let previous = self
+            .rendered_frame
+            .tab_stops
+            .backward(self.focus.as_ref())
+            .find(|handle| tree.focus_contains(container.id, handle.id))
+            .cloned();
+        if let Some(previous) = previous {
+            self.focus(&previous, cx);
+        }
+    }
+
     /// Accessor for the text system.
     pub fn text_system(&self) -> &Rc<WindowTextSystem> {
         &self.text_system

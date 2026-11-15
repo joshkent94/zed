@@ -102,28 +102,36 @@ impl TabStopMap {
     }
 
     pub fn next(&mut self, focused_id: Option<&FocusId>) -> Option<FocusHandle> {
+        self.forward(focused_id).next().cloned()
+    }
+
+    pub fn forward(&mut self, focused_id: Option<&FocusId>) -> impl Iterator<Item = &FocusHandle> {
         self.ensure_sorted();
         let start = focused_id
             .and_then(|id| self.by_id.get(id))
             .map_or(0, |position| position + 1);
-        let node = self.nodes[start..]
+        self.nodes[start..]
             .iter()
             .chain(&self.nodes[..start])
-            .find(|node| node.tab_stop)?;
-        self.focus_handle_for_order(node)
+            .filter(|node| node.tab_stop)
+            .filter_map(|node| self.focus_handle_for_order(node))
     }
 
     pub fn prev(&mut self, focused_id: Option<&FocusId>) -> Option<FocusHandle> {
+        self.backward(focused_id).next().cloned()
+    }
+
+    pub fn backward(&mut self, focused_id: Option<&FocusId>) -> impl Iterator<Item = &FocusHandle> {
         self.ensure_sorted();
         let end = focused_id
             .and_then(|id| self.by_id.get(id).copied())
             .unwrap_or(self.nodes.len());
-        let node = self.nodes[..end]
+        self.nodes[..end]
             .iter()
             .rev()
             .chain(self.nodes[end..].iter().rev())
-            .find(|node| node.tab_stop)?;
-        self.focus_handle_for_order(node)
+            .filter(|node| node.tab_stop)
+            .filter_map(|node| self.focus_handle_for_order(node))
     }
 
     fn ensure_sorted(&mut self) {
@@ -171,13 +179,13 @@ impl TabStopMap {
             .count()
     }
 
-    fn focus_handle_for_order(&self, order: &TabStopNode) -> Option<FocusHandle> {
+    fn focus_handle_for_order(&self, order: &TabStopNode) -> Option<&FocusHandle> {
         let handle = self.insertion_history[order.node_insertion_index].focus_handle();
         debug_assert!(
             handle.is_some(),
             "The order node did not correspond to an element, this is a GPUI bug"
         );
-        handle.cloned()
+        handle
     }
 }
 

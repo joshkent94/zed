@@ -382,6 +382,7 @@ dependencies = [
  "agent-client-protocol",
  "anyhow",
  "async-channel 2.5.0",
+ "axum",
  "base64 0.22.1",
  "chrono",
  "client",

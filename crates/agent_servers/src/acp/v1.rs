@@ -190,6 +190,7 @@ struct PendingAcpSession {
 }
 
 struct SessionConfigResponse {
+    title_tool: Option<super::thread_title::Registration>,
     modes: Option<acp::SessionModeState>,
     config_options: Option<Vec<acp::SessionConfigOption>>,
 }
@@ -834,6 +835,32 @@ impl AcpConnection {
         }
     }
 
+    fn session_mcp_servers(
+        &self,
+        project: &Entity<Project>,
+        tool: Option<acp_thread::ThreadTitleSetter>,
+        cx: &App,
+    ) -> (
+        Vec<acp::McpServer>,
+        Option<super::thread_title::Registration>,
+    ) {
+        let mut mcp_servers = mcp_servers_for_project(project, cx);
+        let capabilities = &self.agent_capabilities.mcp_capabilities;
+        let registration = super::thread_title::register(
+            tool,
+            self.connection.clone().into_raw(),
+            capabilities.acp,
+            capabilities.http,
+            true,
+            project,
+            cx,
+        )
+        .and_then(|registration| super::thread_title::attach_v1(&mut mcp_servers, registration))
+        .log_err()
+        .flatten();
+        (mcp_servers, registration)
+    }
+
     fn session_directories_from_work_dirs(
         &self,
         work_dirs: &PathList,
@@ -865,6 +892,7 @@ impl AcpConnection {
         self.sessions.borrow_mut().insert(
             session_id,
             AcpSession {
+                _title_tool: None,
                 thread: thread.downgrade(),
                 subagent_root: None,
                 replay,
@@ -1119,17 +1147,25 @@ impl AcpConnection {
                     let Some(connection_state) = this.upgrade() else {
                         return Ok(());
                     };
-                    let (modes, config_options) = match response
-                        .and_then(|response| config_state(response.modes, response.config_options))
-                    {
-                        Ok(state) => state,
-                        Err(error) => {
-                            connection_state.remove_session(&session_id, thread.entity_id(), cx);
-                            connection_state
-                                .remove_pending_session(&session_id, thread.entity_id());
-                            return Err(Arc::new(error));
-                        }
-                    };
+                    let ((modes, config_options), title_tool) =
+                        match response.and_then(|response| {
+                            Ok((
+                                config_state(response.modes, response.config_options)?,
+                                response.title_tool,
+                            ))
+                        }) {
+                            Ok(state) => state,
+                            Err(error) => {
+                                connection_state.remove_session(
+                                    &session_id,
+                                    thread.entity_id(),
+                                    cx,
+                                );
+                                connection_state
+                                    .remove_pending_session(&session_id, thread.entity_id());
+                                return Err(Arc::new(error));
+                            }
+                        };
 
                     if thread.upgrade().is_some() {
                         {
@@ -1144,6 +1180,7 @@ impl AcpConnection {
                                     "session was closed or replaced before load completed"
                                 )));
                             };
+                            session._title_tool = title_tool;
                             session.session_modes = modes;
                             session.config_options = config_options;
                         }
@@ -1400,12 +1437,22 @@ impl AgentConnection for AcpConnection {
         work_dirs: PathList,
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
+        self.new_session_with_title_tool(project, work_dirs, None, cx)
+    }
+
+    fn new_session_with_title_tool(
+        self: Rc<Self>,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        tool: Option<acp_thread::ThreadTitleSetter>,
+        cx: &mut App,
+    ) -> Task<Result<Entity<AcpThread>>> {
         let directories = match self.session_directories_from_work_dirs(&work_dirs) {
             Ok(directories) => directories,
             Err(error) => return Task::ready(Err(error)),
         };
         let name = self.id.0.clone();
-        let mcp_servers = mcp_servers_for_project(&project, cx);
+        let (mcp_servers, registration) = self.session_mcp_servers(&project, tool, cx);
         let sends_initial_config_options = self.agent_supports_initial_config_options(cx);
 
         cx.spawn(async move |cx| {
@@ -1545,7 +1592,7 @@ impl AgentConnection for AcpConnection {
 
             cx.update(|cx| {
                 self.register_session(
-                    session_id,
+                    session_id.clone(),
                     &thread,
                     None,
                     modes,
@@ -1554,6 +1601,10 @@ impl AgentConnection for AcpConnection {
                     cx,
                 )
             });
+
+            if let Some(session) = self.sessions.borrow_mut().get_mut(&session_id) {
+                session._title_tool = registration;
+            }
 
             registered
                 .send(())
@@ -1592,13 +1643,25 @@ impl AgentConnection for AcpConnection {
         title: Option<SharedString>,
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
+        self.load_session_with_title_tool(session_id, project, work_dirs, title, None, cx)
+    }
+
+    fn load_session_with_title_tool(
+        self: Rc<Self>,
+        session_id: acp_v2::SessionId,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        title: Option<SharedString>,
+        tool: Option<acp_thread::ThreadTitleSetter>,
+        cx: &mut App,
+    ) -> Task<Result<Entity<AcpThread>>> {
         if !self.agent_capabilities.load_session {
             return Task::ready(Err(anyhow!(LoadError::Other(
                 "Loading sessions is not supported by this agent.".into()
             ))));
         }
 
-        let mcp_servers = mcp_servers_for_project(&project, cx);
+        let (mcp_servers, registration) = self.session_mcp_servers(&project, tool, cx);
         self.open_or_create_session(
             session_id,
             project,
@@ -1614,6 +1677,7 @@ impl AgentConnection for AcpConnection {
                     )
                     .await?;
                     Ok(SessionConfigResponse {
+                        title_tool: registration,
                         modes: response.modes,
                         config_options: response.config_options,
                     })
@@ -1631,6 +1695,18 @@ impl AgentConnection for AcpConnection {
         title: Option<SharedString>,
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
+        self.resume_session_with_title_tool(session_id, project, work_dirs, title, None, cx)
+    }
+
+    fn resume_session_with_title_tool(
+        self: Rc<Self>,
+        session_id: acp_v2::SessionId,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        title: Option<SharedString>,
+        tool: Option<acp_thread::ThreadTitleSetter>,
+        cx: &mut App,
+    ) -> Task<Result<Entity<AcpThread>>> {
         if self
             .agent_capabilities
             .session_capabilities
@@ -1642,7 +1718,7 @@ impl AgentConnection for AcpConnection {
             ))));
         }
 
-        let mcp_servers = mcp_servers_for_project(&project, cx);
+        let (mcp_servers, registration) = self.session_mcp_servers(&project, tool, cx);
         self.open_or_create_session(
             session_id,
             project,
@@ -1658,6 +1734,7 @@ impl AgentConnection for AcpConnection {
                     )
                     .await?;
                     Ok(SessionConfigResponse {
+                        title_tool: registration,
                         modes: response.modes,
                         config_options: response.config_options,
                     })
@@ -1902,30 +1979,6 @@ impl AgentConnection for AcpConnection {
         }) as _)
     }
 
-    fn set_title(
-        &self,
-        session_id: &acp_v2::SessionId,
-        title: SharedString,
-        cx: &mut App,
-    ) -> Option<Task<Result<SharedString>>> {
-        if !cx.has_flag::<AcpBetaFeatureFlag>() {
-            return None;
-        }
-        self.agent_capabilities
-            .session_capabilities
-            .title
-            .as_ref()?;
-        let request = acp::SetSessionTitleRequest::new(
-            acp::SessionId::new(session_id.0.clone()),
-            title.to_string(),
-        );
-        let response = self.connection.send_request(request).block_task();
-        Some(
-            cx.foreground_executor()
-                .spawn(async move { Ok(response.await.map_err(map_acp_error)?.title.into()) }),
-        )
-    }
-
     fn session_list(&self, _cx: &mut App) -> Option<Rc<dyn AgentSessionList>> {
         self.session_list.clone().map(|s| s as _)
     }
@@ -1942,7 +1995,7 @@ pub mod test_support {
 
     use acp_thread::{
         AgentSessionClientUserMessageIds, AgentSessionConfigOptions, AgentSessionModes,
-        AgentSessionRetry, AgentSessionTruncate, AgentTelemetry,
+        AgentSessionRetry, AgentSessionSetTitle, AgentSessionTruncate, AgentTelemetry,
     };
 
     use super::*;
@@ -2075,10 +2128,6 @@ pub mod test_support {
 
     pub struct FakeAcpConnectionHarness {
         pub connection: Rc<AcpConnection>,
-        pub title_requests: async_channel::Receiver<(
-            acp::SetSessionTitleRequest,
-            Responder<acp::SetSessionTitleResponse>,
-        )>,
         pub load_session_count: Arc<AtomicUsize>,
         pub close_session_count: Arc<AtomicUsize>,
         pub authenticate_count: Arc<AtomicUsize>,
@@ -2222,10 +2271,9 @@ pub mod test_support {
         fn set_title(
             &self,
             session_id: &acp_v2::SessionId,
-            title: SharedString,
-            cx: &mut App,
-        ) -> Option<Task<Result<SharedString>>> {
-            self.inner.set_title(session_id, title, cx)
+            cx: &App,
+        ) -> Option<Rc<dyn AgentSessionSetTitle>> {
+            self.inner.set_title(session_id, cx)
         }
 
         fn telemetry(&self) -> Option<Rc<dyn AgentTelemetry>> {
@@ -2272,7 +2320,6 @@ pub mod test_support {
         let (client_transport, agent_transport) = agent_client_protocol::Channel::duplex();
 
         let authenticate_count = Arc::new(AtomicUsize::new(0));
-        let (title_sender, title_requests) = async_channel::unbounded();
         let logout_count = Arc::new(AtomicUsize::new(0));
         let sessions: Rc<RefCell<HashMap<acp_v2::SessionId, AcpSession>>> =
             Rc::new(RefCell::new(HashMap::default()));
@@ -2282,15 +2329,6 @@ pub mod test_support {
         let agent_future = Agent
             .v1()
             .name("fake-agent")
-            .on_receive_request(
-                async move |request: acp::SetSessionTitleRequest, responder, _| {
-                    title_sender
-                        .try_send((request, responder))
-                        .expect("title receiver");
-                    Ok(())
-                },
-                agent_client_protocol::on_receive_request!(),
-            )
             .on_receive_request(
                 async move |req: acp::InitializeRequest, responder, _cx| {
                     responder.respond(
@@ -2485,7 +2523,6 @@ pub mod test_support {
         connection.auth_methods = auth_methods;
         Ok(FakeAcpConnectionHarness {
             connection: Rc::new(connection),
-            title_requests,
             load_session_count,
             close_session_count,
             authenticate_count,
@@ -6420,59 +6457,6 @@ mod tests {
     }
 
     #[gpui::test]
-    async fn v1_session_set_title_for_unloaded_session(cx: &mut gpui::TestAppContext) {
-        cx.update(|cx| {
-            let settings = settings::SettingsStore::test(cx);
-            cx.set_global(settings);
-        });
-        let fs = fs::FakeFs::new(cx.executor());
-        let project = project::Project::test(fs, [], cx).await;
-        let mut harness = test_support::connect_fake_acp_connection(project, cx).await;
-        let session_id = acp_v2::SessionId::new("saved/会話:007");
-        cx.update(|cx| crate::acp::set_acp_beta(true, cx));
-        assert!(
-            cx.update(|cx| harness
-                .connection
-                .set_title(&session_id, "local".into(), cx))
-                .is_none()
-        );
-        Rc::get_mut(&mut harness.connection)
-            .expect("only owner")
-            .agent_capabilities
-            .session_capabilities
-            .title = Some(acp::SessionTitleCapabilities::new());
-        cx.update(|cx| crate::acp::set_acp_beta(false, cx));
-        assert!(
-            cx.update(|cx| harness
-                .connection
-                .set_title(&session_id, "local".into(), cx))
-                .is_none()
-        );
-        assert!(harness.title_requests.is_empty());
-        cx.update(|cx| crate::acp::set_acp_beta(true, cx));
-        let task = cx
-            .update(|cx| {
-                harness
-                    .connection
-                    .set_title(&session_id, "  New title  ".into(), cx)
-            })
-            .expect("advertised title");
-        let (request, responder) = harness.title_requests.recv().await.expect("title request");
-        assert_eq!(
-            request,
-            acp::SetSessionTitleRequest::new(
-                acp::SessionId::new(session_id.0.clone()),
-                "  New title  "
-            )
-        );
-        responder
-            .respond(acp::SetSessionTitleResponse::new("New title"))
-            .expect("respond");
-        assert_eq!(task.await.expect("stored title"), "New title");
-        assert_eq!(harness.load_session_count.load(Ordering::SeqCst), 0);
-    }
-
-    #[gpui::test]
     async fn additional_directories_support_respects_agent_capability(
         cx: &mut gpui::TestAppContext,
     ) {
@@ -6754,6 +6738,7 @@ mod tests {
                         |_, _, _, _| {
                             async move {
                                 Ok(SessionConfigResponse {
+                                    title_tool: None,
                                     modes: None,
                                     config_options: Some(returned),
                                 })
@@ -7105,6 +7090,7 @@ mod tests {
                     move |_, _, _, _| {
                         async move {
                             Ok(SessionConfigResponse {
+                                title_tool: None,
                                 modes: None,
                                 config_options: Some(initial_options),
                             })
@@ -7154,6 +7140,7 @@ mod tests {
                     move |_, _, _, _| {
                         async move {
                             Ok(SessionConfigResponse {
+                                title_tool: None,
                                 modes: None,
                                 config_options: Some(replacement_options),
                             })
@@ -8642,6 +8629,7 @@ exit 7
         sessions.borrow_mut().insert(
             parent_session_id.clone(),
             AcpSession {
+                _title_tool: None,
                 thread: parent.downgrade(),
                 subagent_root: None,
                 replay: None,
@@ -9755,6 +9743,7 @@ exit 7
                                     handle_session_notification,
                                 );
                                 Ok(SessionConfigResponse {
+                                    title_tool: None,
                                     modes: None,
                                     config_options: Some(vec![acp::SessionConfigOption::boolean(
                                         "web_search",

@@ -1325,6 +1325,27 @@ pub(crate) struct StreamingSaveKey {
     sandbox_grants: crate::db::DbSandboxGrants,
 }
 
+/// Model preference writes made in the New Thread modal become permanent on Create.
+#[derive(Clone, Default)]
+pub struct PendingModelDefaults(Rc<RefCell<Vec<Box<dyn FnOnce(&mut App)>>>>);
+
+impl PendingModelDefaults {
+    pub fn push(&self, save: impl FnOnce(&mut App) + 'static) {
+        self.0.borrow_mut().push(Box::new(save));
+    }
+
+    pub fn save(&self, cx: &mut App) {
+        let writes = std::mem::take(&mut *self.0.borrow_mut());
+        for save in writes {
+            save(cx);
+        }
+    }
+
+    pub fn discard(&self) {
+        self.0.borrow_mut().clear();
+    }
+}
+
 pub struct Thread {
     id: acp_v2::SessionId,
     prompt_id: PromptId,
@@ -1372,6 +1393,7 @@ pub struct Thread {
     thinking_enabled: bool,
     thinking_effort: Option<String>,
     speed: Option<Speed>,
+    pending_model_defaults: Option<PendingModelDefaults>,
     /// Nothing changed in a thread-only thread is saved as a default.
     thread_only: bool,
     prompt_capabilities_tx: watch::Sender<acp_v2::PromptCapabilities>,
@@ -1519,6 +1541,7 @@ impl Thread {
             thinking_enabled,
             speed,
             thinking_effort,
+            pending_model_defaults: None,
             thread_only: false,
             prompt_capabilities_tx,
             prompt_capabilities_rx,
@@ -1894,6 +1917,7 @@ impl Thread {
             summarization_model: None,
             thinking_enabled: db_thread.thinking_enabled,
             thinking_effort: db_thread.thinking_effort,
+            pending_model_defaults: None,
             thread_only: db_thread.thread_only,
             speed: db_thread.speed,
             project,
@@ -2243,6 +2267,10 @@ impl Thread {
         self.thread_only
     }
 
+    pub fn set_pending_model_defaults(&mut self, pending: Option<PendingModelDefaults>) {
+        self.pending_model_defaults = pending;
+    }
+
     pub fn mark_thread_only(&mut self, cx: &mut Context<Self>) {
         self.thread_only = true;
         cx.notify();
@@ -2301,11 +2329,14 @@ impl Thread {
         if self.thread_only || self.is_subagent() {
             return;
         }
-        update_settings_file(
-            self.project.read(cx).fs().clone(),
-            cx,
-            move |settings, _cx| update(settings),
-        );
+        let fs = self.project.read(cx).fs().clone();
+        let save =
+            move |cx: &App| update_settings_file(fs, cx, move |settings, _| update(settings));
+        if let Some(pending) = &self.pending_model_defaults {
+            pending.push(move |cx| save(cx));
+        } else {
+            save(cx);
+        }
     }
 
     pub fn last_message(&self) -> Option<&Message> {
@@ -4271,12 +4302,6 @@ impl Thread {
 
     pub fn is_generating_title(&self) -> bool {
         self.pending_title_generation.is_some()
-    }
-
-    pub fn cancel_title_generation(&mut self, cx: &mut Context<Self>) {
-        if self.pending_title_generation.take().is_some() {
-            cx.notify();
-        }
     }
 
     pub fn has_failed_title_generation(&self) -> bool {

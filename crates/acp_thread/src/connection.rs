@@ -99,6 +99,53 @@ pub enum AgentDescriptionFormat {
     Markdown,
 }
 
+/// A rename endpoint bound by the UI to a single sidebar thread.
+#[derive(Clone)]
+pub struct ThreadTitleSetter {
+    requests: async_channel::Sender<(String, futures::channel::oneshot::Sender<Result<String>>)>,
+}
+
+impl ThreadTitleSetter {
+    pub const TOKEN_ENV: &'static str = "ZED_THREAD_MCP_TOKEN";
+    pub const TOOL_NAME: &'static str = "set_zed_thread_title";
+    pub const DESCRIPTION: &'static str =
+        "Set the title of this thread in Zed's sidebar. Returns the saved title.";
+
+    pub fn new(
+        rename: impl Fn(String, &mut App) -> Task<Result<SharedString>> + 'static,
+        cx: &mut App,
+    ) -> Self {
+        let (requests, receiver) = async_channel::bounded::<(
+            String,
+            futures::channel::oneshot::Sender<Result<String>>,
+        )>(16);
+        cx.spawn(async move |cx| {
+            while let Ok((title, reply)) = receiver.recv().await {
+                if reply.is_canceled() {
+                    continue;
+                }
+                let result = cx
+                    .update(|cx| rename(title, cx))
+                    .await
+                    .map(|title| title.to_string());
+                if reply.send(result).is_err() {
+                    log::debug!("Thread title request was cancelled");
+                }
+            }
+        })
+        .detach();
+        Self { requests }
+    }
+
+    pub async fn rename(&self, title: String) -> Result<String> {
+        let (reply, result) = futures::channel::oneshot::channel();
+        self.requests
+            .try_send((title, reply))
+            .map_err(|_| anyhow::anyhow!("Zed sidebar rename unavailable"))?;
+        result.await?
+    }
+}
+
 pub trait AgentConnection {
     fn agent_id(&self) -> AgentId;
 
@@ -118,6 +165,16 @@ pub trait AgentConnection {
     /// It does not wait for process exit or a complete protocol drain.
     fn shutdown(&self) {}
 
+    fn new_session_with_title_tool(
+        self: Rc<Self>,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        _tool: Option<ThreadTitleSetter>,
+        cx: &mut App,
+    ) -> Task<Result<Entity<AcpThread>>> {
+        self.new_session(project, work_dirs, cx)
+    }
+
     fn new_session(
         self: Rc<Self>,
         project: Entity<Project>,
@@ -131,6 +188,18 @@ pub trait AgentConnection {
     }
 
     /// Load an existing session by ID.
+    fn load_session_with_title_tool(
+        self: Rc<Self>,
+        session_id: acp_v2::SessionId,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        title: Option<SharedString>,
+        _tool: Option<ThreadTitleSetter>,
+        cx: &mut App,
+    ) -> Task<Result<Entity<AcpThread>>> {
+        self.load_session(session_id, project, work_dirs, title, cx)
+    }
+
     fn load_session(
         self: Rc<Self>,
         _session_id: acp_v2::SessionId,
@@ -182,6 +251,18 @@ pub trait AgentConnection {
     }
 
     /// Resume an existing session by ID without replaying previous messages.
+    fn resume_session_with_title_tool(
+        self: Rc<Self>,
+        session_id: acp_v2::SessionId,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        title: Option<SharedString>,
+        _tool: Option<ThreadTitleSetter>,
+        cx: &mut App,
+    ) -> Task<Result<Entity<AcpThread>>> {
+        self.resume_session(session_id, project, work_dirs, title, cx)
+    }
+
     fn resume_session(
         self: Rc<Self>,
         _session_id: acp_v2::SessionId,
@@ -320,13 +401,11 @@ pub trait AgentConnection {
         None
     }
 
-    /// Returns the title the agent persisted, since it may normalize the supplied title.
     fn set_title(
         &self,
         _session_id: &acp_v2::SessionId,
-        _title: SharedString,
-        _cx: &mut App,
-    ) -> Option<Task<Result<SharedString>>> {
+        _cx: &App,
+    ) -> Option<Rc<dyn AgentSessionSetTitle>> {
         None
     }
 
@@ -417,6 +496,10 @@ pub trait ReceiptSessionSubmissions {
 
 pub trait AgentSessionRetry {
     fn run(&self, cx: &mut App) -> Task<Result<acp_v1::PromptResponse>>;
+}
+
+pub trait AgentSessionSetTitle {
+    fn run(&self, title: SharedString, cx: &mut App) -> Task<Result<()>>;
 }
 
 pub trait AgentTelemetry {
@@ -1039,7 +1122,6 @@ mod test_support {
         close_session_calls: Arc<Mutex<Vec<acp_v2::SessionId>>>,
         next_close_responses: Arc<Mutex<VecDeque<oneshot::Receiver<Result<()>>>>>,
         set_title_calls: Arc<Mutex<Vec<(acp_v2::SessionId, SharedString)>>>,
-        next_title_response: Arc<Mutex<Option<oneshot::Receiver<Result<SharedString>>>>>,
         cancel_calls: Arc<Mutex<Vec<acp_v2::SessionId>>>,
         shutdown_calls: Arc<AtomicUsize>,
         next_cancel_error: Arc<Mutex<Option<anyhow::Error>>>,
@@ -1089,7 +1171,6 @@ mod test_support {
                 close_session_calls: Default::default(),
                 next_close_responses: Default::default(),
                 set_title_calls: Default::default(),
-                next_title_response: Default::default(),
                 cancel_calls: Default::default(),
                 shutdown_calls: Default::default(),
                 next_cancel_error: Default::default(),
@@ -1187,12 +1268,6 @@ mod test_support {
 
         pub fn take_set_title_calls(&self) -> Vec<(acp_v2::SessionId, SharedString)> {
             std::mem::take(&mut *self.set_title_calls.lock())
-        }
-
-        pub fn defer_next_title_response(&self) -> oneshot::Sender<Result<SharedString>> {
-            let (sender, receiver) = oneshot::channel();
-            assert!(self.next_title_response.lock().replace(receiver).is_none());
-            sender
         }
 
         pub fn take_close_session_calls(&self) -> Vec<acp_v2::SessionId> {
@@ -1594,17 +1669,13 @@ mod test_support {
         fn set_title(
             &self,
             session_id: &acp_v2::SessionId,
-            title: SharedString,
-            cx: &mut App,
-        ) -> Option<Task<Result<SharedString>>> {
+            _cx: &App,
+        ) -> Option<Rc<dyn AgentSessionSetTitle>> {
             self.supports_set_title.then(|| {
-                self.set_title_calls
-                    .lock()
-                    .push((session_id.clone(), title.clone()));
-                match self.next_title_response.lock().take() {
-                    Some(response) => cx.spawn(async move |_| response.await?),
-                    None => Task::ready(Ok(title)),
-                }
+                Rc::new(StubAgentSessionSetTitle {
+                    session_id: session_id.clone(),
+                    calls: self.set_title_calls.clone(),
+                }) as _
             })
         }
 
@@ -1623,6 +1694,18 @@ mod test_support {
 
         fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
             self
+        }
+    }
+
+    struct StubAgentSessionSetTitle {
+        session_id: acp_v2::SessionId,
+        calls: Arc<Mutex<Vec<(acp_v2::SessionId, SharedString)>>>,
+    }
+
+    impl AgentSessionSetTitle for StubAgentSessionSetTitle {
+        fn run(&self, title: SharedString, _cx: &mut App) -> Task<Result<()>> {
+            self.calls.lock().push((self.session_id.clone(), title));
+            Task::ready(Ok(()))
         }
     }
 

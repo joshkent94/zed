@@ -47,10 +47,17 @@ impl ModelSelectorPopover {
             selector.delegate.cycle_favorite_models(window, cx);
         });
     }
-}
 
-impl Render for ModelSelectorPopover {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn is_loading(&self, cx: &App) -> bool {
+        self.selector.read(cx).delegate.is_loading()
+    }
+
+    pub(super) fn render_selector(
+        &self,
+        in_modal: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let selector = self.selector.read(cx);
         let model = selector.delegate.active_model();
         let model_name = model
@@ -76,8 +83,10 @@ impl Render for ModelSelectorPopover {
             }
         });
 
-        PickerPopoverMenu::new(
-            self.selector.clone(),
+        let trigger = if in_modal {
+            crate::ui::modal_dropdown_button("active-model", model_name, &self.menu_handle)
+                .aria_label("Model")
+        } else {
             Button::new("active-model", model_name)
                 .label_size(LabelSize::Small)
                 .color(color)
@@ -91,12 +100,23 @@ impl Render for ModelSelectorPopover {
                         .size(IconSize::XSmall),
                     )
                 })
-                .end_icon(Icon::new(icon).color(Color::Muted).size(IconSize::XSmall)),
+                .end_icon(Icon::new(icon).color(Color::Muted).size(IconSize::XSmall))
+        };
+        PickerPopoverMenu::new(
+            self.selector.clone(),
+            trigger,
             tooltip,
             gpui::Anchor::BottomRight,
             cx,
         )
         .with_handle(self.menu_handle.clone())
         .render(window, cx)
+        .into_any_element()
+    }
+}
+
+impl Render for ModelSelectorPopover {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_selector(false, window, cx)
     }
 }

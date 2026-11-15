@@ -49,7 +49,7 @@ use reqwest_client::ReqwestClient;
 
 use assets::Assets;
 use parking_lot::Mutex;
-use project::{Project, ProjectGroupKey, trusted_worktrees};
+use project::{Project, trusted_worktrees};
 use recent_projects::{RemoteSettings, open_remote_project};
 use release_channel::{AppCommitSha, AppVersion, ReleaseChannel};
 use session::{AppSession, Session};
@@ -209,6 +209,44 @@ fn fail_to_open_window(e: anyhow::Error, _cx: &mut App) {
 }
 static STARTUP_TIME: OnceLock<Instant> = OnceLock::new();
 
+fn run_thread_title_mcp(port: u16) -> anyhow::Result<()> {
+    use std::io::{BufRead as _, Read as _, Write as _};
+
+    let token = std::env::var(acp_thread::ThreadTitleSetter::TOKEN_ENV)?;
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect_policy(reqwest::redirect::Policy::none())
+        .build()?;
+    let url = format!("http://127.0.0.1:{port}/mcp");
+    let mut input = std::io::stdin().lock();
+    let mut output = std::io::stdout().lock();
+    let mut line = String::new();
+    loop {
+        line.clear();
+        if input.by_ref().take(65537).read_line(&mut line)? == 0 {
+            return Ok(());
+        }
+        anyhow::ensure!(line.len() <= 65536, "MCP message exceeds 64 KiB");
+        let response = reqwest_client::runtime().block_on(async {
+            client
+                .post(&url)
+                .bearer_auth(&token)
+                .header("Content-Type", "application/json")
+                .body(line.trim_end().to_owned())
+                .send()
+                .await?
+                .error_for_status()?
+                .bytes()
+                .await
+        })?;
+        if !response.is_empty() {
+            output.write_all(&response)?;
+            output.write_all(b"\n")?;
+            output.flush()?;
+        }
+    }
+}
+
 fn main() {
     STARTUP_TIME.get_or_init(|| Instant::now());
 
@@ -224,6 +262,13 @@ fn main() {
     util::prevent_root_execution();
 
     let args = Args::parse();
+    if let Some(port) = args.thread_title_mcp {
+        if let Err(error) = run_thread_title_mcp(port) {
+            eprintln!("Thread title MCP bridge: {error:#}");
+            std::process::exit(1);
+        }
+        return;
+    }
 
     // `zed --askpass` Makes zed operate in nc/netcat mode for use with askpass
     #[cfg(not(target_os = "windows"))]
@@ -1260,7 +1305,7 @@ impl RequestedProject {
     async fn window_to_restore(
         &self,
         fs: &dyn Fs,
-        mut multi_workspace: workspace::SerializedMultiWorkspace,
+        multi_workspace: workspace::SerializedMultiWorkspace,
     ) -> Option<workspace::SerializedMultiWorkspace> {
         let saved = &multi_workspace.active_workspace;
         if saved.location != SerializedWorkspaceLocation::Local {
@@ -1269,14 +1314,6 @@ impl RequestedProject {
         if self.opens(fs, saved.paths.paths()).await {
             return None;
         }
-        let mut project_groups = Vec::new();
-        for group in std::mem::take(&mut multi_workspace.state.project_groups) {
-            let key = ProjectGroupKey::from(group.clone());
-            if key.host().is_some() || !self.opens(fs, key.path_list().paths()).await {
-                project_groups.push(group);
-            }
-        }
-        multi_workspace.state.project_groups = project_groups;
         Some(multi_workspace)
     }
 }
@@ -1342,13 +1379,11 @@ async fn restore_local_windows(
         let mut restoring = restoring
             .then({
                 let mut cx = cx.clone();
-                let fs = fs.clone();
                 let workspace_id = saved.workspace_id;
                 async move |window| {
                     let window = window?;
                     workspace::restore_native_window_state(window, workspace_id, &mut cx);
-                    workspace::apply_restored_multiworkspace_state(window, &state, fs, &mut cx)
-                        .await;
+                    workspace::apply_restored_multiworkspace_state(window, &state, &mut cx);
                     anyhow::Ok(window)
                 }
             })
@@ -1936,13 +1971,7 @@ pub(crate) async fn restore_or_create_workspace(
                             cx,
                         )
                         .await?;
-                        workspace::apply_restored_multiworkspace_state(
-                            window,
-                            &state,
-                            app_state.fs.clone(),
-                            cx,
-                        )
-                        .await;
+                        workspace::apply_restored_multiworkspace_state(window, &state, cx);
                         Ok::<(), anyhow::Error>(())
                     }
                     .await
@@ -2223,6 +2252,9 @@ struct Args {
 
     #[arg(long, hide = true)]
     dump_all_actions: bool,
+
+    #[arg(long, hide = true)]
+    thread_title_mcp: Option<u16>,
 
     /// Output current environment variables as JSON to stdout
     #[arg(long, hide = true)]

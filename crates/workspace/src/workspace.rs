@@ -1413,6 +1413,13 @@ pub struct ActiveWorktreeCreation {
     pub is_switch: bool,
 }
 
+/// Held by the thread modal until it finishes opening a thread in a new worktree.
+/// The destination keeps a weak handle so cancellation and errors also end the handoff.
+pub struct PendingWorktreeThread;
+
+pub type WorkspaceInitializer =
+    Box<dyn FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + Send>;
+
 /// Captured workspace state used when switching between worktrees.
 /// Stores the layout and open files so they can be restored in the new workspace.
 pub struct PreviousWorkspaceState {
@@ -1518,6 +1525,9 @@ impl AppState {
         use session::Session;
         use settings::SettingsStore;
 
+        if !cx.has_global::<db::AppDatabase>() {
+            cx.set_global(db::AppDatabase::test_new());
+        }
         if !cx.has_global::<SettingsStore>() {
             let settings_store = SettingsStore::test(cx);
             cx.set_global(settings_store);
@@ -1772,6 +1782,7 @@ pub struct Workspace {
     /// reading it as we might end up in a double lease otherwise.
     active_workspace_id: Option<Rc<Cell<EntityId>>>,
     active_worktree_creation: ActiveWorktreeCreation,
+    pub pending_worktree_thread: std::sync::Weak<PendingWorktreeThread>,
     deferred_save_items: Vec<Box<dyn WeakItemHandle>>,
     persisted_recent_navigation_history: Vec<PathBuf>,
     last_active_project_path: Option<ProjectPath>,
@@ -2285,6 +2296,7 @@ impl Workspace {
             multi_workspace,
             active_workspace_id: None,
             active_worktree_creation: ActiveWorktreeCreation::default(),
+            pending_worktree_thread: Default::default(),
             open_in_dev_container: false,
             _dev_container_task: None,
             deferred_save_items: Vec::new(),
@@ -2301,7 +2313,7 @@ impl Workspace {
         app_state: Arc<AppState>,
         requesting_window: Option<WindowHandle<MultiWorkspace>>,
         env: Option<HashMap<String, String>>,
-        init: Option<Box<dyn FnOnce(&mut Workspace, &mut Window, &mut Context<Workspace>) + Send>>,
+        init: Option<WorkspaceInitializer>,
         open_mode: OpenMode,
         cx: &mut App,
     ) -> Task<anyhow::Result<OpenResult>> {
@@ -4271,9 +4283,9 @@ impl Workspace {
         // Sort the paths to ensure we add worktrees for parents before their children.
         abs_paths.sort_unstable();
         cx.spawn_in(window, async move |workspace, cx| {
-            let mut tasks = Vec::with_capacity(abs_paths.len());
+            let mut visibility = Vec::with_capacity(abs_paths.len());
 
-            for abs_path in &abs_paths {
+            for abs_path in &caller_ordered_abs_paths {
                 let visible = match options.visible.as_ref().unwrap_or(&OpenVisible::None) {
                     OpenVisible::All => Some(true),
                     OpenVisible::None => Some(false),
@@ -4288,6 +4300,52 @@ impl Workspace {
                         None => None,
                     },
                 };
+                visibility.push(visible);
+            }
+
+            let (workspace, pane) = if visibility.contains(&Some(true))
+                && let Ok(Some(multi_workspace)) = workspace.read_with(cx, |workspace, cx| {
+                    workspace
+                        .multi_workspace()
+                        .and_then(WeakEntity::upgrade)
+                        .filter(|_| workspace.project().read(cx).hosts_folderless_threads(cx))
+                }) {
+                let roots: Vec<_> = caller_ordered_abs_paths
+                    .iter()
+                    .zip(&visibility)
+                    .filter_map(|(path, visible)| (*visible == Some(true)).then_some(path))
+                    .collect();
+                let opened = async {
+                    multi_workspace
+                        .update_in(cx, |multi_workspace, window, cx| {
+                            multi_workspace.find_or_create_local_workspace(
+                                PathList::new(&roots),
+                                None,
+                                None,
+                                OpenMode::Activate,
+                                None,
+                                window,
+                                cx,
+                            )
+                        })?
+                        .await
+                }
+                .await;
+                match opened {
+                    Ok(destination) => (destination.downgrade(), None),
+                    Err(error) => {
+                        return abs_paths
+                            .iter()
+                            .map(|_| Some(Err(anyhow!("{error:#}"))))
+                            .collect();
+                    }
+                }
+            } else {
+                (workspace, pane)
+            };
+            let mut tasks = Vec::with_capacity(abs_paths.len());
+            for (abs_path, caller_index) in abs_paths.iter().zip(&caller_indices) {
+                let visible = visibility.get(*caller_index).copied().flatten();
                 let project_path = match visible {
                     Some(visible) => match workspace
                         .update(cx, |workspace, cx| {
@@ -10998,7 +11056,7 @@ pub async fn restore_multiworkspace(
         }
     };
 
-    apply_restored_multiworkspace_state(window_handle, &state, app_state.fs.clone(), cx).await;
+    apply_restored_multiworkspace_state(window_handle, &state, cx);
 
     window_handle
         .update(cx, |_, window, _cx| {
@@ -11047,58 +11105,16 @@ pub fn open_saved_workspace(
     }
 }
 
-pub async fn apply_restored_multiworkspace_state(
+pub fn apply_restored_multiworkspace_state(
     window_handle: WindowHandle<MultiWorkspace>,
     state: &MultiWorkspaceState,
-    fs: Arc<dyn fs::Fs>,
     cx: &mut AsyncApp,
 ) {
     let MultiWorkspaceState {
         sidebar_open,
-        project_groups,
         sidebar_state,
         ..
     } = state;
-
-    if !project_groups.is_empty() {
-        // Resolve linked worktree paths to their main repo paths so
-        // stale keys from previous sessions get normalized and deduped.
-        let mut resolved_groups: Vec<SerializedProjectGroupState> = Vec::new();
-        for serialized in project_groups.iter().cloned() {
-            let SerializedProjectGroupState { key, expanded } = serialized.into_restored_state();
-            if key.path_list().paths().is_empty() {
-                continue;
-            }
-            let mut resolved_paths = Vec::new();
-            for path in key.path_list().paths() {
-                if key.host().is_none()
-                    && let Some(common_dir) =
-                        project::discover_root_repo_common_dir(path, fs.as_ref()).await
-                    && !project::is_submodule_git_dir(&common_dir)
-                {
-                    let main_path = project::repo_identity_path(&common_dir, PathStyle::local());
-                    resolved_paths.push(main_path.to_path_buf());
-                } else {
-                    resolved_paths.push(path.to_path_buf());
-                }
-            }
-            let resolved =
-                ProjectGroupKey::new(key.host().cloned(), PathList::new(&resolved_paths));
-            if !resolved_groups.iter().any(|g| g.key == resolved) {
-                resolved_groups.push(SerializedProjectGroupState {
-                    key: resolved,
-                    expanded,
-                });
-            }
-        }
-
-        window_handle
-            .update(cx, |multi_workspace, _window, cx| {
-                multi_workspace.restore_project_groups(resolved_groups, cx);
-            })
-            .ok();
-    }
-
     if *sidebar_open {
         window_handle
             .update(cx, |multi_workspace, _, cx| {
@@ -11981,6 +11997,15 @@ pub fn open_paths(
             }
         }
 
+        if let Some(host) = reuse_target.take_if(|target| {
+            !matches!(target.visible, OpenVisible::None)
+                && target.workspace.read_with(cx, |workspace, cx| {
+                    workspace.project().read(cx).hosts_folderless_threads(cx)
+                })
+        }) {
+            creation_window = Some(host.window);
+        }
+
         // Fallback for directories: when no flag is specified and no existing
         // workspace matched, check the user's setting to decide whether to add
         // the directory as a new workspace in the active window's MultiWorkspace
@@ -12243,6 +12268,7 @@ pub fn open_remote_project_with_new_connection(
             window,
             None,
             None,
+            None,
             cx,
         )
         .await?;
@@ -12258,6 +12284,7 @@ pub fn open_remote_project_with_existing_connection(
     window: WindowHandle<MultiWorkspace>,
     provisional_project_group_key: Option<ProjectGroupKey>,
     source_workspace: Option<WeakEntity<Workspace>>,
+    init: Option<WorkspaceInitializer>,
     cx: &mut AsyncApp,
 ) -> Task<Result<(Entity<Workspace>, Vec<Option<Box<dyn ItemHandle>>>)>> {
     cx.spawn(async move |cx| {
@@ -12273,6 +12300,7 @@ pub fn open_remote_project_with_existing_connection(
             window,
             provisional_project_group_key,
             source_workspace,
+            init,
             cx,
         )
         .await
@@ -12288,6 +12316,7 @@ async fn open_remote_project_inner(
     window: WindowHandle<MultiWorkspace>,
     provisional_project_group_key: Option<ProjectGroupKey>,
     source_workspace: Option<WeakEntity<Workspace>>,
+    init: Option<WorkspaceInitializer>,
     cx: &mut AsyncApp,
 ) -> Result<(Entity<Workspace>, Vec<Option<Box<dyn ItemHandle>>>)> {
     let mut project_paths_to_open = vec![];
@@ -12328,6 +12357,9 @@ async fn open_remote_project_inner(
                 workspace.centered_layout = serialized.centered_layout;
             }
 
+            if let Some(init) = init {
+                init(&mut workspace, window, cx);
+            }
             workspace
         });
 

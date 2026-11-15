@@ -73,15 +73,16 @@ use workspace::Workspace;
 use crate::agent_configuration::ManageProfilesModal;
 pub use crate::agent_connection_store::{ActiveAcpConnection, AgentConnectionStore};
 pub use crate::agent_panel::{
-    AgentPanel, AgentPanelEvent, AgentPanelTerminalInfo, TerminalId, ThreadTitleRegenerationResult,
+    AgentPanel, AgentPanelEvent, AgentPanelTerminalInfo, ProjectError, TerminalId,
+    ThreadTitleRegenerationResult,
 };
 use crate::agent_registry_ui::AgentRegistryPage;
 pub use crate::inline_assistant::InlineAssistant;
-pub use crate::message_editor::MessageEditorEvent;
+pub use crate::message_editor::{MessageEditor, MessageEditorEvent, remap_mention_paths};
 pub use crate::thread_metadata_store::ThreadId;
 pub use agent_diff::{AgentDiffPane, AgentDiffToolbar};
 pub use conversation_view::open_markdown_in_workspace;
-pub use conversation_view::{ConversationView, StateChange};
+pub use conversation_view::{ConversationView, PreparedThreadSettings, StateChange};
 pub use external_source_prompt::ExternalSourcePrompt;
 pub(crate) use mode_selector::ModeSelector;
 pub(crate) use model_selector::ModelSelector;
@@ -479,6 +480,12 @@ pub struct NewExternalAgentThread {
     #[serde(deserialize_with = "deserialize_external_agent_id")]
     agent: AgentId,
 }
+
+/// Opens a dialog to choose an agent, project, worktree, and optional first message for a new thread.
+#[derive(Default, Clone, PartialEq, Deserialize, JsonSchema, Action)]
+#[action(namespace = agent)]
+#[serde(deny_unknown_fields)]
+pub struct NewThreadWithPrompt;
 
 fn deserialize_external_agent_id<'de, D>(deserializer: D) -> Result<AgentId, D::Error>
 where
@@ -1183,6 +1190,7 @@ mod tests {
             compaction_model: None,
             inline_alternatives: vec![],
             favorite_models: vec![],
+            external_agent_hidden_models: Default::default(),
             default_profile: AgentProfileId::default(),
             profiles: Default::default(),
             notify_when_agent_waiting: NotifyWhenAgentWaiting::default(),

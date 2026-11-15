@@ -253,6 +253,7 @@ pub struct Project {
     toolchain_store: Option<Entity<ToolchainStore>>,
     agent_location: Option<AgentLocation>,
     downloading_files: Arc<Mutex<HashMap<(WorktreeId, String), DownloadingFile>>>,
+    folderless_thread_host: Arc<()>,
     last_worktree_paths: WorktreePaths,
 }
 
@@ -1498,6 +1499,7 @@ impl Project {
 
                 agent_location: None,
                 downloading_files: Default::default(),
+                folderless_thread_host: Arc::default(),
                 last_worktree_paths: WorktreePaths::default(),
             }
         })
@@ -1740,6 +1742,7 @@ impl Project {
                 toolchain_store: Some(toolchain_store),
                 agent_location: None,
                 downloading_files: Default::default(),
+                folderless_thread_host: Arc::default(),
                 last_worktree_paths: WorktreePaths::default(),
             };
 
@@ -2034,6 +2037,7 @@ impl Project {
                 toolchain_store: None,
                 agent_location: None,
                 downloading_files: Default::default(),
+                folderless_thread_host: Arc::default(),
                 last_worktree_paths: WorktreePaths::default(),
             };
             project.set_role(role, cx);
@@ -2559,6 +2563,17 @@ impl Project {
                 }
             })
             .collect()
+    }
+
+    /// Keeps a local, folderless project available to the session when another folder opens.
+    pub fn retain_folderless_thread_host(&self, cx: &App) -> Option<Arc<()>> {
+        (self.is_local() && self.visible_worktrees(cx).next().is_none())
+            .then(|| self.folderless_thread_host.clone())
+    }
+
+    pub fn hosts_folderless_threads(&self, cx: &App) -> bool {
+        Arc::strong_count(&self.folderless_thread_host) > 1
+            && self.visible_worktrees(cx).next().is_none()
     }
 
     pub fn default_path_list(&self, cx: &App) -> PathList {
@@ -5444,44 +5459,6 @@ impl Project {
         })
     }
 
-    /// Returns a task that resolves when the given worktree's `Entity` is
-    /// fully dropped (all strong references released), not merely when
-    /// `remove_worktree` is called. `remove_worktree` drops the store's
-    /// reference and emits `WorktreeRemoved`, but other code may still
-    /// hold a strong handle — the worktree isn't safe to delete from
-    /// disk until every handle is gone.
-    ///
-    /// We use `observe_release` on the specific entity rather than
-    /// listening for `WorktreeReleased` events because it's simpler at
-    /// the call site (one awaitable task, no subscription / channel /
-    /// ID filtering).
-    pub fn wait_for_worktree_release(
-        &mut self,
-        worktree_id: WorktreeId,
-        cx: &mut Context<Self>,
-    ) -> Task<Result<()>> {
-        let Some(worktree) = self.worktree_for_id(worktree_id, cx) else {
-            return Task::ready(Ok(()));
-        };
-
-        let (released_tx, released_rx) = futures::channel::oneshot::channel();
-        let released_tx = std::sync::Arc::new(Mutex::new(Some(released_tx)));
-        let release_subscription =
-            cx.observe_release(&worktree, move |_project, _released_worktree, _cx| {
-                if let Some(released_tx) = released_tx.lock().take() {
-                    let _ = released_tx.send(());
-                }
-            });
-
-        cx.spawn(async move |_project, _cx| {
-            let _release_subscription = release_subscription;
-            released_rx
-                .await
-                .map_err(|_| anyhow!("worktree release observer dropped before release"))?;
-            Ok(())
-        })
-    }
-
     pub fn remove_worktree(&mut self, id_to_remove: WorktreeId, cx: &mut Context<Self>) {
         self.worktree_store.update(cx, |worktree_store, cx| {
             worktree_store.remove_worktree(id_to_remove, cx);
@@ -6947,6 +6924,22 @@ impl ProjectGroupKey {
         &self.paths
     }
 
+    pub fn path_detail_map<'a>(
+        keys: impl IntoIterator<Item = &'a ProjectGroupKey>,
+    ) -> std::collections::HashMap<PathBuf, usize> {
+        let mut all_paths: Vec<PathBuf> = keys
+            .into_iter()
+            .flat_map(|key| key.paths.paths().iter().cloned())
+            .collect();
+        all_paths.sort_unstable();
+        all_paths.dedup();
+        let path_details =
+            util::disambiguate::compute_disambiguation_details(&all_paths, |path, detail| {
+                path_suffix(path, detail)
+            });
+        all_paths.into_iter().zip(path_details).collect()
+    }
+
     pub fn display_name(
         &self,
         path_detail_map: &std::collections::HashMap<PathBuf, usize>,
@@ -6969,7 +6962,7 @@ impl ProjectGroupKey {
         if names.is_empty() {
             "Empty Workspace".into()
         } else {
-            names.join(", ").into()
+            names.join(" / ").into()
         }
     }
 

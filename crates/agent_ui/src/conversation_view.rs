@@ -102,6 +102,9 @@ use crate::{
     ToggleThinkingMode, UndoLastReject,
 };
 
+/// Agents announce their commands shortly after a session starts, and some never do.
+const COMMANDS_ANNOUNCEMENT_TIMEOUT: Duration = Duration::from_secs(10);
+
 const STOPWATCH_THRESHOLD: Duration = Duration::from_secs(30);
 const TOKEN_THRESHOLD: u64 = 250;
 
@@ -813,19 +816,97 @@ pub enum AcpServerViewEvent {
 
 impl EventEmitter<AcpServerViewEvent> for ConversationView {}
 
+/// Carries the modal's choices across sessions without keeping the old agent process alive.
+#[derive(Clone, Default)]
+pub struct PreparedThreadSettings {
+    selection: Option<InitialModelSelection>,
+    defaults: agent::PendingModelDefaults,
+}
+
+#[derive(Clone)]
+enum InitialModelSelection {
+    Native {
+        model: Box<language_model::LanguageModel>,
+        thinking: bool,
+        effort: Option<String>,
+        speed: Option<language_model::Speed>,
+        thread_only: bool,
+    },
+    Config(Vec<(acp_v2::SessionConfigId, acp_v2::SessionConfigValueId)>),
+    Legacy(acp_thread::AgentModelId),
+}
+
+impl InitialModelSelection {
+    fn apply(&self, thread: &Entity<AcpThread>, cx: &mut App) -> Task<Result<()>> {
+        let thread = thread.read(cx);
+        let connection = thread.connection();
+        let session_id = thread.session_id();
+        match self {
+            Self::Config(values) => crate::config_options::apply_model_and_thinking_values(
+                values.clone(),
+                connection.session_config_options(session_id, cx),
+                cx,
+            ),
+            Self::Native {
+                model,
+                thinking,
+                effort,
+                speed,
+                thread_only,
+            } => {
+                let Some(target) = connection
+                    .clone()
+                    .downcast::<agent::NativeAgentConnection>()
+                    .and_then(|native| native.thread(session_id, cx))
+                else {
+                    return Task::ready(Err(anyhow!("Native thread is unavailable")));
+                };
+                target.update(cx, |target, cx| {
+                    if *thread_only {
+                        target.mark_thread_only(cx);
+                    }
+                    target.set_model((**model).clone(), cx);
+                    target.set_thinking_enabled(*thinking, cx);
+                    target.set_thinking_effort(effort.clone(), cx);
+                    target.set_speed(*speed, cx);
+                });
+                Task::ready(Ok(()))
+            }
+            Self::Legacy(model) => {
+                let Some(selector) = connection.model_selector(session_id) else {
+                    return Task::ready(Err(anyhow!("Agent model selector is unavailable")));
+                };
+                selector.select_model(model.clone(), cx)
+            }
+        }
+    }
+}
+
 pub struct ConversationView {
     agent: Rc<dyn AgentServer>,
     connection_store: Entity<AgentConnectionStore>,
     connection_key: Agent,
     agent_server_store: Entity<AgentServerStore>,
     workspace: WeakEntity<Workspace>,
+    _folderless_thread_host: Option<Arc<()>>,
     project: Entity<Project>,
     thread_store: Option<Entity<ThreadStore>>,
     pub(crate) thread_id: ThreadId,
     pub(crate) root_session_id: Option<acp_v2::SessionId>,
     server_state: ServerState,
     recovery: Option<ThreadRecovery>,
+    has_connected: bool,
     saved_submissions: Vec<SavedSubmission>,
+    pub(super) prepared_settings: Option<PreparedThreadSettings>,
+    selection_warning: Option<String>,
+    pub(super) pending_initial_prompt: Option<String>,
+    /// The prompt's mentions and images, sent in place of `pending_initial_prompt` through the message editor.
+    pub(super) pending_initial_content: Option<Vec<acp_v2::ContentBlock>>,
+    /// Sends the prompt once the session announces its commands, or gives up waiting.
+    /// Holds the prompt's text, so a prompt the user has since sent or edited is left alone.
+    awaiting_commands: Option<(String, Task<()>)>,
+    /// Kept out of the thread list and draft storage until it is adopted by the panel.
+    unlisted: bool,
     pending_selections: Vec<AgentContextSelection>,
     focus_handle: FocusHandle,
     notification_tag: Option<NotificationTag>,
@@ -875,7 +956,9 @@ impl ConversationView {
     }
 
     pub(crate) fn has_saved_input(&self) -> bool {
-        self.recovery.is_some() || !self.saved_submissions.is_empty()
+        self.pending_initial_prompt.is_some()
+            || self.recovery.is_some()
+            || !self.saved_submissions.is_empty()
     }
 
     pub fn pending_tool_call<'a>(
@@ -906,6 +989,52 @@ impl ConversationView {
     pub(crate) fn root_thread(&self, cx: &App) -> Option<Entity<AcpThread>> {
         self.root_thread_view()
             .map(|view| view.read(cx).thread.clone())
+    }
+
+    /// Sends the message editor's prompt once the session can recognize the commands in it.
+    fn send_when_commands_announced(
+        &mut self,
+        view: Entity<ThreadView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // The native agent's commands are known when its thread is built, and it announces none later if it has none.
+        let is_native = view.read(cx).as_native_thread(cx).is_some();
+        if is_native
+            || view
+                .read(cx)
+                .session_capabilities
+                .read()
+                .has_slash_completions()
+        {
+            view.update(cx, |view, cx| view.send(window, cx));
+            return;
+        }
+        let prompt = view.read(cx).message_editor.read(cx).text(cx);
+        let timeout = cx.spawn_in(window, async move |this, cx| {
+            cx.background_executor()
+                .timer(COMMANDS_ANNOUNCEMENT_TIMEOUT)
+                .await;
+            // An agent may never announce commands; sending lets the editor report any unknown one.
+            this.update_in(cx, |this, window, cx| {
+                this.send_awaited_prompt(&view, window, cx)
+            })
+            .log_err();
+        });
+        self.awaiting_commands = Some((prompt, timeout));
+    }
+
+    fn send_awaited_prompt(
+        &mut self,
+        view: &Entity<ThreadView>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some((prompt, _timeout)) = self.awaiting_commands.take()
+            && view.read(cx).message_editor.read(cx).text(cx) == prompt
+        {
+            view.update(cx, |view, cx| view.send(window, cx));
+        }
     }
 
     pub fn root_thread_view(&self) -> Option<Entity<ThreadView>> {
@@ -1149,6 +1278,7 @@ impl ConversationView {
             connection_key: connection_key.clone(),
             agent_server_store,
             workspace,
+            _folderless_thread_host: project.read(cx).retain_folderless_thread_host(cx),
             project: project.clone(),
             thread_store,
             thread_id,
@@ -1168,7 +1298,14 @@ impl ConversationView {
                 cx,
             ),
             recovery: None,
+            has_connected: false,
             saved_submissions: Vec::new(),
+            prepared_settings: None,
+            selection_warning: None,
+            pending_initial_prompt: None,
+            pending_initial_content: None,
+            awaiting_commands: None,
+            unlisted: false,
             pending_selections: Vec::new(),
             notification_tag: None,
             notification_for_action: false,
@@ -1212,6 +1349,7 @@ impl ConversationView {
         cx.emit(StateChange);
         cx.emit(AcpServerViewEvent::ActiveThreadChanged);
         if matches!(&self.server_state, ServerState::Connected(_)) {
+            self.has_connected = true;
             cx.emit(RootThreadUpdated);
         }
         cx.notify();
@@ -1360,7 +1498,14 @@ impl ConversationView {
                 ),
             };
         }
-        let session_work_dirs = work_dirs.unwrap_or_else(|| project.read(cx).default_path_list(cx));
+        let project_ref = project.read(cx);
+        let session_work_dirs = work_dirs
+            .filter(|dirs| {
+                !dirs.is_empty()
+                    || !project_ref.is_local()
+                    || project_ref.visible_worktrees(cx).next().is_some()
+            })
+            .unwrap_or_else(|| project_ref.default_path_list(cx));
 
         let connection_entry = connection_store.update(cx, |store, cx| {
             store.request_connection(connection_key, agent.clone(), cx)
@@ -1439,14 +1584,34 @@ impl ConversationView {
             else {
                 return;
             };
+            let Ok(setter) = this.update(cx, |view, cx| {
+                let thread_id = view.thread_id;
+                if project.read(cx).is_via_collab() {
+                    return None;
+                }
+                Some(acp_thread::ThreadTitleSetter::new(
+                    move |title, cx| {
+                        let Some(store) = ThreadMetadataStore::try_global(cx) else {
+                            return Task::ready(Err(anyhow!("Sidebar thread store unavailable")));
+                        };
+                        store.update(cx, |store, cx| {
+                            store.set_title_override(thread_id, title.into(), cx)
+                        })
+                    },
+                    cx,
+                ))
+            }) else {
+                return;
+            };
             let result = if let Some(session_id) = resume_session_id.clone() {
                 cx.update(|_, cx| {
                     if connection.supports_load_session() {
-                        connection.clone().load_session(
+                        connection.clone().load_session_with_title_tool(
                             session_id,
                             project.clone(),
                             session_work_dirs,
                             title,
+                            setter.clone(),
                             cx,
                         )
                     } else if recovering {
@@ -1455,11 +1620,12 @@ impl ConversationView {
                         )))
                     } else if connection.supports_resume_session() {
                         resumed_without_history = true;
-                        connection.clone().resume_session(
+                        connection.clone().resume_session_with_title_tool(
                             session_id,
                             project.clone(),
                             session_work_dirs,
                             title,
+                            setter.clone(),
                             cx,
                         )
                     } else {
@@ -1471,9 +1637,12 @@ impl ConversationView {
                 .log_err()
             } else {
                 cx.update(|_, cx| {
-                    connection
-                        .clone()
-                        .new_session(project.clone(), session_work_dirs, cx)
+                    connection.clone().new_session_with_title_tool(
+                        project.clone(),
+                        session_work_dirs,
+                        setter.clone(),
+                        cx,
+                    )
                 })
                 .log_err()
             };
@@ -1500,12 +1669,48 @@ impl ConversationView {
                     }
                     Err(error)
                 }
-                Ok(thread) => Ok(thread),
+                Ok(thread) => {
+                    let selection = this.update(cx, |view, cx| {
+                        view.prepared_settings
+                            .as_ref()
+                            .and_then(|settings| settings.selection.as_ref())
+                            .map(|selection| selection.apply(&thread, cx))
+                    });
+                    match selection {
+                        Ok(Some(task)) => Ok((thread, task.await.err())),
+                        Ok(None) => Ok((thread, None)),
+                        Err(error) => Err(error),
+                    }
+                }
             };
 
             this.update_in(cx, |this, window, cx| {
                 match result {
-                    Ok(thread) => {
+                    Ok((thread, selection_error)) => {
+                        let hold_prompt = selection_error.is_some();
+                        if let Some(settings) = this.prepared_settings.as_mut() {
+                            settings.selection = None;
+                        }
+                        if let Some(error) = selection_error {
+                            let message =
+                                format!("Choose model settings before sending: {error:#}");
+                            thread.update(cx, |thread, cx| {
+                                thread.push_notice(
+                                    acp_v2::Notice::new(
+                                        acp_v2::NoticeSeverity::Warning,
+                                        "Model settings could not be applied",
+                                    )
+                                    .description(message.clone()),
+                                    cx,
+                                );
+                            });
+                            if this.unlisted {
+                                this.selection_warning = Some(message);
+                            }
+                            if let Some(settings) = &this.prepared_settings {
+                                settings.defaults.discard();
+                            }
+                        }
                         if let Some(recovery) = &this.recovery {
                             thread.update(cx, |thread, cx| {
                                 thread.set_draft_prompt(Some(recovery.draft.clone()), cx);
@@ -1514,6 +1719,16 @@ impl ConversationView {
                         this.clear_resolved_request_elicitations_for_connection(&connection, cx);
                         let root_session_id = thread.read(cx).session_id().clone();
 
+                        if let Some(setter) = setter
+                            && let Some(native) = connection
+                                .clone()
+                                .downcast::<agent::NativeAgentConnection>()
+                                .and_then(|connection| connection.thread(&root_session_id, cx))
+                        {
+                            native.update(cx, |native, _| {
+                                native.add_tool(agent::SetZedThreadTitleTool(setter))
+                            });
+                        }
                         let conversation = cx.new(|cx| {
                             let mut conversation = Conversation::default();
                             conversation.register_thread(thread.clone(), cx);
@@ -1569,6 +1784,44 @@ impl ConversationView {
                             }),
                             cx,
                         );
+                        if this.prepared_settings.is_some() {
+                            if this.unlisted {
+                                this.bind_prepared_defaults(cx);
+                            } else {
+                                this.commit_prepared_settings(cx);
+                            }
+                        }
+                        if let Some(view) = this.root_thread_view()
+                            && let Some(prompt) = this.pending_initial_prompt.take()
+                        {
+                            let content = this.pending_initial_content.take();
+                            if hold_prompt || content.is_some() {
+                                let content = content.unwrap_or_else(|| {
+                                    vec![acp_v2::ContentBlock::Text(acp_v2::TextContent::new(
+                                        prompt,
+                                    ))]
+                                });
+                                view.update(cx, |view, cx| {
+                                    cx.emit(AcpThreadViewEvent::Interacted);
+                                    view.message_editor.update(cx, |editor, cx| {
+                                        editor.set_message(content, window, cx)
+                                    });
+                                });
+                                if !hold_prompt {
+                                    this.send_when_commands_announced(view, window, cx);
+                                }
+                            } else {
+                                // The message editor trims whitespace. A prompt submitted in the modal is already final.
+                                let blocks = vec![acp_v2::ContentBlock::Text(
+                                    acp_v2::TextContent::new(prompt),
+                                )];
+                                view.update(cx, |view, cx| {
+                                    cx.emit(AcpThreadViewEvent::Interacted);
+                                    let contents = Task::ready(Ok(Some((blocks, Vec::new()))));
+                                    view.send_content(contents, false, window, cx);
+                                });
+                            }
+                        }
                         if let Some(recovery) = this.recovery.take() {
                             this.saved_submissions.extend(recovery.submissions);
                         }
@@ -1991,6 +2244,95 @@ impl ConversationView {
 
     pub fn agent_key(&self) -> &Agent {
         &self.connection_key
+    }
+
+    pub(crate) fn project(&self) -> &Entity<Project> {
+        &self.project
+    }
+
+    pub(crate) fn has_connected(&self) -> bool {
+        self.has_connected
+    }
+
+    /// Whether the agent is waiting for the user to sign in before a session can start.
+    pub fn needs_authentication(&self) -> bool {
+        self.as_connected()
+            .is_some_and(|connected| !connected.auth_state.is_ok())
+    }
+
+    pub(crate) fn is_unlisted(&self) -> bool {
+        self.unlisted
+    }
+
+    pub(crate) fn set_unlisted(&mut self, unlisted: bool) {
+        self.unlisted = unlisted;
+    }
+
+    pub fn take_model_selection_warning(&mut self) -> Option<String> {
+        self.selection_warning.take()
+    }
+
+    fn bind_prepared_defaults(&self, cx: &mut App) {
+        let defaults = self
+            .prepared_settings
+            .as_ref()
+            .map(|settings| settings.defaults.clone());
+        if let Some(native) = self.as_native_thread(cx) {
+            native.update(cx, |thread, _| {
+                thread.set_pending_model_defaults(defaults.clone())
+            });
+        }
+        if let Some(options) = self
+            .root_thread_view()
+            .and_then(|view| view.read(cx).config_options_view.clone())
+        {
+            options.update(cx, |options, _| options.pending_defaults = defaults);
+        }
+    }
+
+    pub(super) fn commit_prepared_settings(&mut self, cx: &mut App) {
+        if self.root_thread_view().is_some()
+            && let Some(settings) = self.prepared_settings.take()
+        {
+            self.bind_prepared_defaults(cx);
+            settings.defaults.save(cx);
+        }
+    }
+
+    pub fn prepared_model_settings(&self, cx: &App) -> PreparedThreadSettings {
+        let mut settings = self.prepared_settings.clone().unwrap_or_default();
+        let Some(thread) = self.root_thread_view() else {
+            return settings;
+        };
+        let view = thread.read(cx);
+        settings.selection = if let Some(options) = &view.config_options_view {
+            let values = options.read(cx).model_and_thinking_values();
+            (!values.is_empty()).then_some(InitialModelSelection::Config(values))
+        } else if let Some(native) = self.as_native_thread(cx) {
+            let native = native.read(cx);
+            native.model().map(|model| InitialModelSelection::Native {
+                model: Box::new(model.clone()),
+                thinking: native.thinking_enabled(),
+                effort: native.thinking_effort().cloned(),
+                speed: native.speed(),
+                thread_only: native.is_thread_only(),
+            })
+        } else {
+            view.model_selector
+                .as_ref()
+                .and_then(|selector| selector.read(cx).active_model(cx))
+                .map(|model| InitialModelSelection::Legacy(model.id.clone()))
+        };
+        settings
+    }
+
+    pub fn message_editor(&self, cx: &App) -> Option<Entity<MessageEditor>> {
+        Some(self.root_thread_view()?.read(cx).message_editor.clone())
+    }
+
+    /// A lost connection also ends in a load error, but leaves input worth keeping.
+    pub fn failed_to_start(&self) -> bool {
+        !self.has_connected && matches!(self.server_state, ServerState::LoadError { .. })
     }
 
     /// User renames are stored in ThreadMetadataStore.
@@ -2443,6 +2785,9 @@ impl ConversationView {
                             editor.set_placeholder_text(&new_placeholder, window, cx);
                         });
                     });
+                    if self.root_thread_view().as_ref() == Some(&thread_view) {
+                        self.send_awaited_prompt(&thread_view, window, cx);
+                    }
                 }
             }
             AcpThreadEvent::ModeUpdated(_mode) => {
@@ -2462,7 +2807,7 @@ impl ConversationView {
                 }
             }
             AcpThreadEvent::PromptUpdated => {
-                if !is_subagent && thread.read(cx).is_draft_thread() {
+                if !is_subagent && !self.unlisted && thread.read(cx).is_draft_thread() {
                     self.schedule_draft_prompt_persist(cx);
                 }
                 cx.notify();
@@ -3390,6 +3735,7 @@ impl ConversationView {
                             this.root_session_id.as_ref(),
                             this.recovery.as_ref(),
                             &this.saved_submissions,
+                            this.pending_initial_prompt.as_deref(),
                         ) {
                             Ok(saved) => {
                                 cx.write_to_clipboard(ClipboardItem::new_string(saved));
@@ -8331,6 +8677,76 @@ pub(crate) mod tests {
     }
 
     #[gpui::test]
+    async fn rejected_worktree_settings_leave_the_prompt_and_attachment_editable(
+        cx: &mut TestAppContext,
+    ) {
+        init_test(cx);
+        let server = StubAgentServer::default_response();
+        let (base, cx) = setup_conversation_view(server, cx).await;
+        let image = acp_thread::content::from_v1(png_image()).unwrap();
+        let view = base.update_in(cx, |base, window, cx| {
+            cx.new(|cx| {
+                let mut view = ConversationView::new(
+                    base.agent.clone(),
+                    base.connection_store.clone(),
+                    base.connection_key.clone(),
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    base.workspace.clone(),
+                    base.project.clone(),
+                    base.thread_store.clone(),
+                    AgentThreadSource::Sidebar,
+                    window,
+                    cx,
+                );
+                view.prepared_settings = Some(PreparedThreadSettings {
+                    selection: Some(InitialModelSelection::Config(vec![(
+                        "effort".into(),
+                        "high".into(),
+                    )])),
+                    ..Default::default()
+                });
+                view.pending_initial_prompt = Some("Review this image".to_owned());
+                view.pending_initial_content = Some(vec![
+                    acp_v2::ContentBlock::Text(acp_v2::TextContent::new("Review this image")),
+                    image,
+                ]);
+                view
+            })
+        });
+        cx.run_until_parked();
+        cx.executor().advance_clock(Duration::from_secs(5));
+        cx.run_until_parked();
+        view.read_with(cx, |view, cx| {
+            let thread = view.root_thread(cx).unwrap().read(cx);
+            assert!(
+                thread
+                    .entries()
+                    .iter()
+                    .all(|entry| entry.user_message().is_none())
+            );
+            assert!(thread.notices().iter().any(|(_, notice)| {
+                notice
+                    .description
+                    .as_deref()
+                    .is_some_and(|message| message.contains("Agent configuration is unavailable"))
+            }));
+            let editor = view.message_editor(cx).expect("an editable draft");
+            let blocks = editor.read(cx).draft_content_blocks_snapshot(cx);
+            assert!(
+                blocks
+                    .iter()
+                    .any(|block| matches!(block, acp_v2::ContentBlock::Image(_)))
+            );
+            assert!(editor.read(cx).text(cx).contains("Review this image"));
+            assert!(view.prepared_settings.is_none());
+        });
+    }
+
+    #[gpui::test]
     async fn test_resume_without_history_adds_notice(cx: &mut TestAppContext) {
         init_test(cx);
 
@@ -8749,7 +9165,7 @@ pub(crate) mod tests {
             cx.read(|cx| {
                 let store = ThreadMetadataStore::global(cx);
                 let metadata = store.read(cx).entry(thread_id).expect("live metadata");
-                assert_eq!(metadata.title.as_deref(), title);
+                assert_eq!(metadata.title.as_deref(), Some("Old cached title"));
                 assert_eq!(metadata.title_override.as_deref(), title_override);
             });
         }
@@ -8836,6 +9252,91 @@ pub(crate) mod tests {
                 "Expected refusal error to be set"
             );
         });
+    }
+
+    #[gpui::test]
+    async fn test_new_thread_is_listed_until_its_session_fails_to_start(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree("/project", json!({ "src": {} })).await;
+        let project = Project::test(fs, ["/project".as_ref()], cx).await;
+        let (multi_workspace, cx) =
+            cx.add_window_view(|window, cx| MultiWorkspace::test_new(project.clone(), window, cx));
+        let workspace = multi_workspace.read_with(cx, |mw, _| mw.workspace().clone());
+        let thread_store = cx.update(|_window, cx| cx.new(|cx| ThreadStore::new(cx)));
+        let connection_store =
+            cx.update(|_window, cx| cx.new(|cx| AgentConnectionStore::new(project.clone(), cx)));
+
+        let conversation_view = cx.update(|window, cx| {
+            cx.new(|cx| {
+                ConversationView::new(
+                    Rc::new(FailingAgentServer),
+                    connection_store.clone(),
+                    Agent::Custom { id: "Test".into() },
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    workspace.downgrade(),
+                    project,
+                    Some(thread_store),
+                    AgentThreadSource::AgentPanel,
+                    window,
+                    cx,
+                )
+            })
+        });
+        let thread_id = conversation_view.read_with(cx, |view, _| view.thread_id);
+        let is_listed = |cx: &mut VisualTestContext| {
+            cx.update(|_window, cx| {
+                crate::thread_metadata_store::ThreadMetadataStore::global(cx)
+                    .read(cx)
+                    .entry(thread_id)
+                    .is_some()
+            })
+        };
+        assert!(is_listed(cx), "listed before the session exists");
+
+        cx.run_until_parked();
+        conversation_view.read_with(cx, |view, _| assert!(view.failed_to_start()));
+        assert!(!is_listed(cx), "discarded once the session failed to start");
+    }
+
+    #[gpui::test]
+    async fn test_draft_stays_listed_when_its_connection_is_lost(cx: &mut TestAppContext) {
+        init_test(cx);
+
+        let (conversation_view, cx) =
+            setup_conversation_view(StubAgentServer::new(StubAgentConnection::new()), cx).await;
+        let thread_id = conversation_view.read_with(cx, |view, _| view.thread_id);
+        let is_listed = |cx: &mut VisualTestContext| {
+            cx.update(|_window, cx| {
+                crate::thread_metadata_store::ThreadMetadataStore::global(cx)
+                    .read(cx)
+                    .entry(thread_id)
+                    .is_some()
+            })
+        };
+        assert!(is_listed(cx));
+
+        let thread =
+            active_thread(&conversation_view, cx).read_with(cx, |view, _| view.thread.clone());
+        thread.update(cx, |_, cx| {
+            cx.emit(AcpThreadEvent::LoadError(LoadError::Other(
+                "connection lost".into(),
+            )));
+        });
+        cx.run_until_parked();
+
+        conversation_view.read_with(cx, |view, _| {
+            assert!(matches!(view.server_state, ServerState::LoadError { .. }));
+        });
+        assert!(
+            is_listed(cx),
+            "typed input may not be persisted yet when a connection is lost"
+        );
     }
 
     #[gpui::test]
@@ -18723,13 +19224,33 @@ pub(crate) mod tests {
                         .read(cx)
                         .entry(thread_id)
                         .expect("RootThreadUpdated should save the thread metadata");
-                    assert_eq!(metadata.title.as_deref(), title);
+                    assert_eq!(metadata.title, None);
                     assert_eq!(metadata.title_override.as_deref(), title_override);
-                    assert_eq!(metadata.display_title().as_ref(), display_title);
+                    assert_eq!(
+                        metadata.display_title().as_ref(),
+                        title_override.unwrap_or(DEFAULT_THREAD_TITLE)
+                    );
                     let session_info = acp_thread::AgentSessionInfo::from(metadata);
-                    assert_eq!(session_info.title.as_deref(), title_override.or(title));
+                    assert_eq!(session_info.title.as_deref(), title_override);
                 });
             };
+
+        let store = cx.update(|_, cx| ThreadMetadataStore::global(cx));
+        store
+            .update(cx, |store, cx| {
+                store.set_title_override(thread_id, "Skill title".into(), cx)
+            })
+            .await
+            .unwrap();
+        cx.run_until_parked();
+        assert_title(None, Some("Skill title"), cx);
+        assert!(connection.take_set_title_calls().is_empty());
+        store.update(cx, |store, cx| {
+            let mut metadata = store.entry(thread_id).unwrap().clone();
+            metadata.title_override = None;
+            store.save(metadata, cx);
+        });
+        cx.run_until_parked();
 
         cx.focus(&title_editor);
         for title in [Some("Agent Title"), Some("Replacement Title"), None] {
@@ -18749,11 +19270,7 @@ pub(crate) mod tests {
         cx.write_to_clipboard(ClipboardItem::new_string(DEFAULT_THREAD_TITLE.into()));
         cx.dispatch_action(Paste);
         cx.run_until_parked();
-        assert_title(None, Some(DEFAULT_THREAD_TITLE), cx);
-        assert!(connection.take_set_title_calls().is_empty());
-        cx.focus(&conversation_view);
-        cx.run_until_parked();
-        assert_title(Some(DEFAULT_THREAD_TITLE), None, cx);
+        assert_title(Some(DEFAULT_THREAD_TITLE), Some(DEFAULT_THREAD_TITLE), cx);
         assert_eq!(
             connection.take_set_title_calls(),
             vec![(session_id.clone(), DEFAULT_THREAD_TITLE.into())]
@@ -18766,10 +19283,17 @@ pub(crate) mod tests {
                 thread.update_session_info(acp_v2::SessionInfoUpdate::new().title(title), cx);
             });
             cx.run_until_parked();
-            assert_title(title, None, cx);
+            assert_title(title, Some(DEFAULT_THREAD_TITLE), cx);
             assert!(connection.take_set_title_calls().is_empty());
         }
 
+        cx.update(|_, cx| {
+            ThreadMetadataStore::global(cx).update(cx, |store, cx| {
+                let mut metadata = store.entry(thread_id).expect("thread metadata").clone();
+                metadata.title_override = None;
+                store.save(metadata, cx);
+            });
+        });
         thread.update(cx, |thread, cx| {
             thread.update_session_info(
                 acp_v2::SessionInfoUpdate::new().title("Agent title to keep"),
@@ -18779,7 +19303,6 @@ pub(crate) mod tests {
         cx.run_until_parked();
         assert_title(Some("Agent title to keep"), None, cx);
         assert!(connection.take_set_title_calls().is_empty());
-        cx.focus(&title_editor);
         cx.dispatch_action(editor::actions::DeleteLine);
         cx.run_until_parked();
         cx.write_to_clipboard(ClipboardItem::new_string("Agent title to keep".into()));
@@ -18787,12 +19310,6 @@ pub(crate) mod tests {
         cx.run_until_parked();
         assert_title(Some("Agent title to keep"), Some("Agent title to keep"), cx);
         assert!(connection.take_set_title_calls().is_empty());
-        cx.focus(&conversation_view);
-        cx.run_until_parked();
-        assert_eq!(
-            connection.take_set_title_calls(),
-            vec![(session_id.clone(), "Agent title to keep".into())]
-        );
         for title in [Some("Agent replacement after explicit choice"), None] {
             thread.update(cx, |thread, cx| {
                 let title = title
@@ -18801,7 +19318,7 @@ pub(crate) mod tests {
                 thread.update_session_info(acp_v2::SessionInfoUpdate::new().title(title), cx);
             });
             cx.run_until_parked();
-            assert_title(title, None, cx);
+            assert_title(title, Some("Agent title to keep"), cx);
             assert!(connection.take_set_title_calls().is_empty());
         }
 
@@ -18813,27 +19330,28 @@ pub(crate) mod tests {
         cx.focus(&title_editor);
 
         cx.dispatch_action(editor::actions::DeleteLine);
-        cx.simulate_input("My  Custom Title");
+        cx.simulate_input("My Custom Title");
 
         cx.run_until_parked();
 
-        assert_title(None, Some("My  Custom Title"), cx);
-        assert!(connection.take_set_title_calls().is_empty());
-        let response = connection.defer_next_title_response();
-        cx.focus(&conversation_view);
-        cx.run_until_parked();
+        title_editor.read_with(cx, |editor, cx| {
+            assert_eq!(editor.text(cx), "My Custom Title");
+        });
+        thread.read_with(cx, |thread, _cx| {
+            assert_eq!(thread.title(), Some("My Custom Title".into()));
+        });
+        assert_title(Some("My Custom Title"), Some("My Custom Title"), cx);
+        let title_calls = connection.take_set_title_calls();
         assert_eq!(
-            connection.take_set_title_calls(),
-            vec![(session_id, "My  Custom Title".into())]
+            title_calls.last(),
+            Some(&(session_id.clone(), "My Custom Title".into()))
         );
-        response
-            .send(Ok("My Custom Title".into()))
-            .expect("reply to rename");
-        cx.run_until_parked();
-        assert_title(Some("My Custom Title"), None, cx);
+        assert!(title_calls.iter().all(|(id, title)| {
+            id == &session_id && "My Custom Title".starts_with(title.as_ref())
+        }));
 
         cx.focus(&conversation_view);
-        for title in [Some("Renamed in another client"), None] {
+        for title in [Some("Subsequent Agent Title"), None] {
             thread.update(cx, |thread, cx| {
                 let title = title
                     .map(|title| MaybeUndefined::Value(title.into()))
@@ -18841,82 +19359,9 @@ pub(crate) mod tests {
                 thread.update_session_info(acp_v2::SessionInfoUpdate::new().title(title), cx);
             });
             cx.run_until_parked();
-            assert_title(title, None, cx);
+            assert_title(title, Some("My Custom Title"), cx);
             assert!(connection.take_set_title_calls().is_empty());
         }
-    }
-
-    #[gpui::test]
-    async fn test_empty_title_edit_restores_local_title(cx: &mut TestAppContext) {
-        init_test(cx);
-        let connection = StubAgentConnection::new();
-        let (conversation_view, cx) =
-            setup_conversation_view(StubAgentServer::new(connection.clone()), cx).await;
-        add_to_workspace(conversation_view.clone(), cx);
-        let title_editor = active_thread(&conversation_view, cx)
-            .read_with(cx, |view, _| view.title_editor.clone());
-        let thread_id = conversation_view.read_with(cx, |view, _| view.thread_id);
-        let store = cx.read(ThreadMetadataStore::global);
-        store.update(cx, |store, cx| {
-            store.set_title_override(thread_id, "Previous local title".into(), cx);
-        });
-        cx.run_until_parked();
-
-        cx.focus(&title_editor);
-        cx.dispatch_action(editor::actions::SelectAll);
-        cx.simulate_input("ab");
-        cx.dispatch_action(editor::actions::Backspace);
-        cx.run_until_parked();
-        cx.dispatch_action(editor::actions::Backspace);
-        cx.run_until_parked();
-        assert_eq!(title_editor.read_with(cx, |editor, cx| editor.text(cx)), "");
-        cx.focus(&conversation_view);
-        cx.run_until_parked();
-
-        assert!(connection.take_set_title_calls().is_empty());
-        assert_eq!(
-            title_editor.read_with(cx, |editor, cx| editor.text(cx)),
-            "Previous local title"
-        );
-        store.read_with(cx, |store, _| {
-            assert_eq!(
-                store.entry(thread_id).unwrap().title_override.as_deref(),
-                Some("Previous local title")
-            );
-        });
-
-        let response = connection.defer_next_title_response();
-        cx.focus(&title_editor);
-        cx.dispatch_action(editor::actions::SelectAll);
-        cx.simulate_input("First  title");
-        cx.focus(&conversation_view);
-        cx.run_until_parked();
-        let calls = connection.take_set_title_calls();
-        assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].1, "First  title");
-
-        cx.focus(&title_editor);
-        cx.dispatch_action(editor::actions::SelectAll);
-        cx.simulate_input("Second");
-        cx.dispatch_action(editor::actions::DeleteLine);
-        cx.run_until_parked();
-        response
-            .send(Ok("First title".into()))
-            .expect("finish the earlier rename");
-        cx.run_until_parked();
-        assert_eq!(title_editor.read_with(cx, |editor, cx| editor.text(cx)), "");
-        cx.focus(&conversation_view);
-        cx.run_until_parked();
-        assert!(connection.take_set_title_calls().is_empty());
-        assert_eq!(
-            title_editor.read_with(cx, |editor, cx| editor.text(cx)),
-            "First title"
-        );
-        store.read_with(cx, |store, _| {
-            let metadata = store.entry(thread_id).unwrap();
-            assert_eq!(metadata.title.as_deref(), Some("First title"));
-            assert!(metadata.title_override.is_none());
-        });
     }
 
     #[gpui::test]
