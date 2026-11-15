@@ -468,6 +468,7 @@ impl Render for WelcomePage {
             .child(
                 v_flex()
                     .id("welcome-content")
+                    .debug_selector(|| "workspace-welcome-content".into())
                     .p_8()
                     .max_w_128()
                     .size_full()

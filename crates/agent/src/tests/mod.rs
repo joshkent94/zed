@@ -7096,109 +7096,71 @@ async fn test_lsp_tools_gated_by_feature_flag(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-async fn test_thread_tools_feature_gating(cx: &mut TestAppContext) {
+async fn test_workspace_tools_require_a_zed_workspace(cx: &mut TestAppContext) {
     let fake = init_test(cx);
 
-    // `CreateThreadToolFeatureFlag::enabled_for_staff()` returns true, which
-    // means tests in debug builds resolve it to ON unless we explicitly
-    // override it via `FeatureFlagsSettings`. Register the settings type and
-    // install an (empty) `FeatureFlagStore` global so the `cx.has_flag` path
-    // actually consults overrides instead of falling back to the
-    // staff-debug-build default.
-    cx.update(|cx| {
-        SettingsStore::update_global(cx, |store, _| {
-            store.register_setting::<feature_flags::FeatureFlagsSettings>();
+    cx.update(|cx| cx.update_flags(false, vec![]));
+
+    for has_workspace_tools in [false, true] {
+        let fs = FakeFs::new(cx.executor());
+        fs.insert_tree(path!("/test"), json!({})).await;
+        let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
+        let project_context = cx.new(|_cx| ProjectContext::default());
+        let context_server_store =
+            project.read_with(cx, |project, _| project.context_server_store());
+        let context_server_registry =
+            cx.new(|cx| ContextServerRegistry::new(context_server_store.clone(), cx));
+        let model = fake.model("fake");
+        let environment = Rc::new(cx.update(|cx| {
+            FakeThreadEnvironment::default().with_terminal(FakeTerminalHandle::new_never_exits(cx))
+        }));
+
+        let thread = cx.new(|cx| {
+            let mut thread = Thread::new(
+                project,
+                project_context,
+                context_server_registry,
+                Templates::new(),
+                Some(model.clone()),
+                cx,
+            );
+            thread.add_default_tools(environment, cx);
+            if has_workspace_tools {
+                thread.zed_workspace_tools = Some(acp_thread::ZedWorkspaceTools::new(
+                    |_, _| Task::ready(Ok(json!({}))),
+                    cx,
+                ));
+            }
+            thread
         });
-        cx.update_flags(false, vec![]);
-    });
 
-    fn set_flag_override(value: &str, cx: &mut TestAppContext) {
-        cx.update(|cx| {
-            SettingsStore::update_global(cx, |store, cx| {
-                store.update_user_settings(cx, |content| {
-                    content
-                        .feature_flags
-                        .get_or_insert_default()
-                        .insert("create-thread-tool".to_string(), value.to_string());
-                });
-            });
-        });
-    }
-
-    let fs = FakeFs::new(cx.executor());
-    fs.insert_tree(path!("/test"), json!({})).await;
-    let project = Project::test(fs, [path!("/test").as_ref()], cx).await;
-    let project_context = cx.new(|_cx| ProjectContext::default());
-    let context_server_store = project.read_with(cx, |project, _| project.context_server_store());
-    let context_server_registry =
-        cx.new(|cx| ContextServerRegistry::new(context_server_store.clone(), cx));
-    let model = fake.model("fake");
-    let environment = Rc::new(cx.update(|cx| {
-        FakeThreadEnvironment::default().with_terminal(FakeTerminalHandle::new_never_exits(cx))
-    }));
-
-    let thread = cx.new(|cx| {
-        let mut thread = Thread::new(
-            project,
-            project_context,
-            context_server_registry,
-            Templates::new(),
-            Some(model.clone()),
-            cx,
-        );
-        thread.add_default_tools(environment, cx);
         thread
-    });
+            .update(cx, |thread, cx| {
+                thread.send(ClientUserMessageId::new(), ["hello"], cx)
+            })
+            .unwrap();
+        cx.run_until_parked();
 
-    // Both tools are registered regardless of feature state. Only creating a
-    // sibling thread is gated; model discovery is also used by subagents.
-    thread.read_with(cx, |thread, _| {
-        assert!(thread.has_registered_tool(CreateThreadTool::NAME));
-        assert!(thread.has_registered_tool(ListAgentsAndModelsTool::NAME));
-    });
-
-    // Flag explicitly off: model discovery remains available.
-    set_flag_override("off", cx);
-    thread
-        .update(cx, |thread, cx| {
-            thread.send(ClientUserMessageId::new(), ["hello"], cx)
-        })
-        .unwrap();
-    cx.run_until_parked();
-
-    let completion = fake.pending_completions().pop().unwrap();
-    let tool_names = tool_names_for_completion(&completion);
-    assert!(!tool_names.iter().any(|tool| tool == CreateThreadTool::NAME));
-    assert!(
-        tool_names
-            .iter()
-            .any(|tool| tool == ListAgentsAndModelsTool::NAME)
-    );
-    // Sanity check: an unrelated default tool should still be exposed.
-    assert!(
-        tool_names.iter().any(|t| t == ReadFileTool::NAME),
-        "expected non-sibling-thread tools to still be exposed, got: {tool_names:?}"
-    );
-    fake.end_last(&model);
-    cx.run_until_parked();
-
-    // Flag explicitly on: the next completion request includes both tools.
-    set_flag_override("on", cx);
-    thread
-        .update(cx, |thread, cx| {
-            thread.send(ClientUserMessageId::new(), ["hello again"], cx)
-        })
-        .unwrap();
-    cx.run_until_parked();
-
-    let completion = fake.pending_completions().pop().unwrap();
-    let tool_names = tool_names_for_completion(&completion);
-    assert!(tool_names.iter().any(|tool| tool == CreateThreadTool::NAME));
-    assert!(
-        tool_names
-            .iter()
-            .any(|tool| tool == ListAgentsAndModelsTool::NAME)
-    );
+        let completion = fake.pending_completions().pop().unwrap();
+        let tool_names = tool_names_for_completion(&completion);
+        for name in [
+            CreateThreadTool::NAME,
+            CreateWorktreeTool::NAME,
+            ListProjectsTool::NAME,
+        ] {
+            assert_eq!(
+                tool_names.iter().any(|tool| tool == name),
+                has_workspace_tools,
+                "{name} with workspace tools {has_workspace_tools}: {tool_names:?}"
+            );
+        }
+        assert!(
+            tool_names
+                .iter()
+                .any(|tool| tool == ListAgentsAndModelsTool::NAME),
+            "{tool_names:?}"
+        );
+    }
 }
 
 #[gpui::test]

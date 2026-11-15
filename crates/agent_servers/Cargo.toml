@@ -12,7 +12,6 @@ test-support = [
     "project/test-support",
     "dep:env_logger",
     "client/test-support",
-    "dep:gpui_tokio",
     "reqwest_client/test-support",
     "dep:indoc",
     "dep:tempfile",
@@ -27,6 +26,7 @@ path = "src/agent_servers.rs"
 doctest = false
 
 [dependencies]
+axum = { version = "0.6", default-features = false, features = ["json", "http1", "tokio"] }
 acp_thread.workspace = true
 action_log.workspace = true
 async-channel.workspace = true
@@ -41,7 +41,7 @@ feature_flags.workspace = true
 fs.workspace = true
 futures.workspace = true
 gpui.workspace = true
-gpui_tokio = { workspace = true, optional = true }
+gpui_tokio.workspace = true
 http_client.workspace = true
 indoc = { workspace = true, optional = true }
 language_model.workspace = true

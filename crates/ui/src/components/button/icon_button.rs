@@ -50,6 +50,11 @@ impl IconButton {
         this
     }
 
+    pub fn debug_selector(mut self, selector: &'static str) -> Self {
+        self.base.base = self.base.base.debug_selector(|| selector.to_owned());
+        self
+    }
+
     pub fn shape(mut self, shape: IconButtonShape) -> Self {
         self.shape = shape;
         self

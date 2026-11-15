@@ -1240,11 +1240,11 @@ impl PromptCompletionProvider {
         let include_root_name = workspace.visible_worktrees(cx).count() > 1;
 
         if let Some(agent_panel) = workspace.panel::<AgentPanel>(cx)
-            && let Some(thread) = agent_panel.read(cx).active_agent_thread(cx)
-            && let Some(title) = thread.read(cx).title()
+            && let Some(view) = agent_panel.read(cx).active_thread_view(cx)
+            && let Some(title) = view.read(cx).title(cx)
         {
             mentions.insert(MentionUri::Thread {
-                id: thread.read(cx).session_id().clone(),
+                id: view.read(cx).thread.read(cx).session_id().clone(),
                 name: title.to_string(),
             });
         }

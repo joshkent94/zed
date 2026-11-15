@@ -141,13 +141,11 @@ pub fn truncate_draft_label(raw: &str) -> Option<SharedString> {
 /// drafts restored from disk — but not yet opened — still show a meaningful
 /// title instead of the generic default.
 pub fn display_label_for_draft(
-    workspace: Option<&Entity<Workspace>>,
+    panel: Option<&AgentPanel>,
     thread_id: ThreadId,
     cx: &App,
 ) -> Option<SharedString> {
-    let in_memory = workspace
-        .and_then(|ws| ws.read(cx).panel::<AgentPanel>(cx))
-        .and_then(|panel| panel.read(cx).editor_text_if_in_memory(thread_id, cx));
+    let in_memory = panel.and_then(|panel| panel.editor_text_if_in_memory(thread_id, cx));
     match in_memory {
         Some(Some(raw)) => return truncate_draft_label(&raw),
         Some(None) => return None,

@@ -27,7 +27,7 @@ use agent_client_protocol::{
 use anyhow::anyhow;
 use collections::HashMap;
 use feature_flags::{AcpBetaFeatureFlag, FeatureFlagAppExt as _};
-use futures::channel::mpsc;
+use futures::channel::{mpsc, oneshot};
 use futures::future::Shared;
 use futures::{Future, FutureExt as _};
 use project::agent_server_store::{
@@ -56,22 +56,32 @@ use crate::{CURSOR_ID, GEMINI_ID};
 
 pub const GEMINI_TERMINAL_AUTH_METHOD_ID: &str = "spawn-gemini-cli";
 const PARAMETERIZED_MODEL_PICKER_META_KEY: &str = "parameterizedModelPicker";
+
+pub(super) struct DefaultConfigTask {
+    _task: Task<()>,
+    completion: Shared<oneshot::Receiver<()>>,
+}
+
 async fn close_session_and_drain(
     connection: &ConnectionTo<Agent>,
     session_id: acp_v2::SessionId,
     supports_close: bool,
     dispatch_tx: &mpsc::UnboundedSender<ForegroundWork>,
 ) -> Result<()> {
-    if supports_close {
+    let closed = if supports_close {
         connection
             .send_request(acp::CloseSessionRequest::new(acp::SessionId::new(
                 session_id.0,
             )))
             .block_task()
             .await
-            .log_err();
-    }
-    drain_foreground_queue(dispatch_tx).await
+            .map(|_| ())
+            .map_err(map_acp_error)
+    } else {
+        Ok(())
+    };
+    let drained = drain_foreground_queue(dispatch_tx).await;
+    closed.and(drained)
 }
 
 pub struct AcpConnection {
@@ -89,7 +99,7 @@ pub struct AcpConnection {
     accepts_subagent_updates: bool,
     request_elicitations: Entity<ElicitationStore>,
     defaults: AcpConnectionDefaults,
-    _child: Option<transport::OwnedChild>,
+    child: RefCell<Option<transport::OwnedChild>>,
     session_list: Option<Rc<AcpSessionList>>,
     debug_log: AcpDebugLog,
     _settings_subscription: Subscription,
@@ -191,6 +201,7 @@ struct PendingAcpSession {
 }
 
 struct SessionConfigResponse {
+    title_tool: Option<super::thread_title::Registration>,
     modes: Option<acp::SessionModeState>,
     config_options: Option<Vec<acp::SessionConfigOption>>,
 }
@@ -785,7 +796,7 @@ impl AcpConnection {
             dispatch_tx,
             _wait_task: wait_task,
             _stderr_task: stderr_task,
-            _child: Some(child),
+            child: RefCell::new(Some(child)),
         };
         cx.update(|cx| result.refresh_auth_status(cx));
         Ok(result)
@@ -828,7 +839,7 @@ impl AcpConnection {
             accepts_subagent_updates,
             request_elicitations,
             defaults,
-            _child: None,
+            child: RefCell::new(None),
             session_list: None,
             debug_log: AcpDebugLog::default(),
             _settings_subscription: settings_subscription,
@@ -841,6 +852,32 @@ impl AcpConnection {
             _wait_task: Task::ready(()),
             _stderr_task: Task::ready(()).shared(),
         }
+    }
+
+    fn session_mcp_servers(
+        &self,
+        project: &Entity<Project>,
+        tool: Option<acp_thread::ThreadTitleSetter>,
+        cx: &App,
+    ) -> (
+        Vec<acp::McpServer>,
+        Option<super::thread_title::Registration>,
+    ) {
+        let mut mcp_servers = self.mcp_servers_for_project(project, cx);
+        let capabilities = &self.agent_capabilities.mcp_capabilities;
+        let registration = super::thread_title::register(
+            tool,
+            self.connection.clone().into_raw(),
+            capabilities.acp,
+            capabilities.http,
+            true,
+            project,
+            cx,
+        )
+        .and_then(|registration| super::thread_title::attach_v1(&mut mcp_servers, registration))
+        .log_err()
+        .flatten();
+        (mcp_servers, registration)
     }
 
     fn session_directories_from_work_dirs(
@@ -889,7 +926,7 @@ impl AcpConnection {
         replay: Option<Rc<RefCell<super::SessionReplay>>>,
         session_modes: Option<Rc<RefCell<acp::SessionModeState>>>,
         config_options: Option<ConfigOptions>,
-        default_config_task: Option<Task<()>>,
+        default_config_task: Option<DefaultConfigTask>,
         cx: &mut App,
     ) {
         let session_id = thread.read(cx).session_id().clone();
@@ -906,6 +943,7 @@ impl AcpConnection {
         self.sessions.borrow_mut().insert(
             session_id,
             AcpSession {
+                _title_tool: None,
                 thread: thread.downgrade(),
                 subagent_root: None,
                 replay,
@@ -989,6 +1027,9 @@ impl AcpConnection {
                         &dispatch_tx,
                     )
                     .await;
+                    if let Err(error) = &result {
+                        log::warn!("Failed to close ACP session: {error:#}");
+                    }
                     if let Some(this) = this.upgrade() {
                         this.remove_session(&session_id, thread_id, cx);
                         this.remove_pending_session(&session_id, thread_id);
@@ -1139,17 +1180,25 @@ impl AcpConnection {
                     let Some(connection_state) = this.upgrade() else {
                         return Ok(());
                     };
-                    let (modes, config_options) = match response
-                        .and_then(|response| config_state(response.modes, response.config_options))
-                    {
-                        Ok(state) => state,
-                        Err(error) => {
-                            connection_state.remove_session(&session_id, thread.entity_id(), cx);
-                            connection_state
-                                .remove_pending_session(&session_id, thread.entity_id());
-                            return Err(Arc::new(error));
-                        }
-                    };
+                    let ((modes, config_options), title_tool) =
+                        match response.and_then(|response| {
+                            Ok((
+                                config_state(response.modes, response.config_options)?,
+                                response.title_tool,
+                            ))
+                        }) {
+                            Ok(state) => state,
+                            Err(error) => {
+                                connection_state.remove_session(
+                                    &session_id,
+                                    thread.entity_id(),
+                                    cx,
+                                );
+                                connection_state
+                                    .remove_pending_session(&session_id, thread.entity_id());
+                                return Err(Arc::new(error));
+                            }
+                        };
 
                     if thread.upgrade().is_some() {
                         {
@@ -1164,6 +1213,7 @@ impl AcpConnection {
                                     "session was closed or replaced before load completed"
                                 )));
                             };
+                            session._title_tool = title_tool;
                             session.session_modes = modes;
                             session.config_options = config_options;
                         }
@@ -1212,13 +1262,14 @@ impl AcpConnection {
         session_id: &acp_v2::SessionId,
         config_options: &ConfigOptions,
         cx: &mut AsyncApp,
-    ) -> Task<()> {
+    ) -> DefaultConfigTask {
         let id = self.id.clone();
         let defaults = self.defaults.clone();
         let session_id = session_id.clone();
         let config_options = config_options.clone();
         let connection = self.connection.clone();
-        cx.spawn(async move |_| {
+        let (finished, completion) = oneshot::channel();
+        let task = cx.spawn(async move |_| {
             let mut attempted_defaults = Vec::new();
             loop {
                 let current_options = config_options.config_options.borrow().clone();
@@ -1295,7 +1346,14 @@ impl AcpConnection {
                     .await
                     .log_err();
             }
-        })
+            if finished.send(()).is_err() {
+                log::trace!("ACP session was released while applying startup defaults");
+            }
+        });
+        DefaultConfigTask {
+            _task: task,
+            completion: completion.shared(),
+        }
     }
 }
 
@@ -1402,6 +1460,32 @@ fn meta_terminal_auth_task(
 }
 
 impl AgentConnection for AcpConnection {
+    fn shutdown(&self) {
+        drop(self.child.borrow_mut().take());
+    }
+
+    fn close_temporary_session(
+        self: Rc<Self>,
+        thread: Entity<AcpThread>,
+        cx: &mut App,
+    ) -> Task<Result<()>> {
+        let session_id = thread.read(cx).session_id().clone();
+        self.release_session(session_id.clone(), thread.downgrade(), cx);
+        let closing = self
+            .pending_sessions
+            .borrow()
+            .get(&session_id)
+            .map(|pending| pending.task.clone());
+        cx.spawn(async move |_| {
+            let result = closing
+                .context("Temporary ACP session could not be closed")?
+                .await
+                .map_err(|error| anyhow!("{error:#}"));
+            drop(thread);
+            result
+        })
+    }
+
     fn agent_id(&self) -> AgentId {
         self.id.clone()
     }
@@ -1424,12 +1508,22 @@ impl AgentConnection for AcpConnection {
         work_dirs: PathList,
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
+        self.new_session_with_title_tool(project, work_dirs, None, cx)
+    }
+
+    fn new_session_with_title_tool(
+        self: Rc<Self>,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        tool: Option<acp_thread::ThreadTitleSetter>,
+        cx: &mut App,
+    ) -> Task<Result<Entity<AcpThread>>> {
         let directories = match self.session_directories_from_work_dirs(&work_dirs) {
             Ok(directories) => directories,
             Err(error) => return Task::ready(Err(error)),
         };
         let name = self.id.0.clone();
-        let mcp_servers = self.mcp_servers_for_project(&project, cx);
+        let (mcp_servers, registration) = self.session_mcp_servers(&project, tool, cx);
         let sends_initial_config_options = self.agent_supports_initial_config_options(cx);
 
         cx.spawn(async move |cx| {
@@ -1552,10 +1646,14 @@ impl AgentConnection for AcpConnection {
             });
 
             let thread = cx.update(|cx| {
-                let thread = self.create_session_thread(session_id, project, work_dirs, None, cx);
+                let thread = self.create_session_thread(session_id.clone(), project, work_dirs, None, cx);
                 self.register_session(&thread, None, modes, config_options, default_config_task, cx);
                 thread
             });
+
+            if let Some(session) = self.sessions.borrow_mut().get_mut(&session_id) {
+                session._title_tool = registration;
+            }
 
             registered
                 .send(())
@@ -1594,13 +1692,25 @@ impl AgentConnection for AcpConnection {
         title: Option<SharedString>,
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
+        self.load_session_with_title_tool(session_id, project, work_dirs, title, None, cx)
+    }
+
+    fn load_session_with_title_tool(
+        self: Rc<Self>,
+        session_id: acp_v2::SessionId,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        title: Option<SharedString>,
+        tool: Option<acp_thread::ThreadTitleSetter>,
+        cx: &mut App,
+    ) -> Task<Result<Entity<AcpThread>>> {
         if !self.agent_capabilities.load_session {
             return Task::ready(Err(anyhow!(LoadError::Other(
                 "Loading sessions is not supported by this agent.".into()
             ))));
         }
 
-        let mcp_servers = self.mcp_servers_for_project(&project, cx);
+        let (mcp_servers, registration) = self.session_mcp_servers(&project, tool, cx);
         self.open_or_create_session(
             session_id,
             project,
@@ -1616,6 +1726,7 @@ impl AgentConnection for AcpConnection {
                     )
                     .await?;
                     Ok(SessionConfigResponse {
+                        title_tool: registration,
                         modes: response.modes,
                         config_options: response.config_options,
                     })
@@ -1633,13 +1744,25 @@ impl AgentConnection for AcpConnection {
         title: Option<SharedString>,
         cx: &mut App,
     ) -> Task<Result<Entity<AcpThread>>> {
+        self.resume_session_with_title_tool(session_id, project, work_dirs, title, None, cx)
+    }
+
+    fn resume_session_with_title_tool(
+        self: Rc<Self>,
+        session_id: acp_v2::SessionId,
+        project: Entity<Project>,
+        work_dirs: PathList,
+        title: Option<SharedString>,
+        tool: Option<acp_thread::ThreadTitleSetter>,
+        cx: &mut App,
+    ) -> Task<Result<Entity<AcpThread>>> {
         if !self.supports_resume_session() {
             return Task::ready(Err(anyhow!(LoadError::Other(
                 "Resuming sessions is not supported by this agent.".into()
             ))));
         }
 
-        let mcp_servers = self.mcp_servers_for_project(&project, cx);
+        let (mcp_servers, registration) = self.session_mcp_servers(&project, tool, cx);
         self.open_or_create_session(
             session_id,
             project,
@@ -1655,6 +1778,7 @@ impl AgentConnection for AcpConnection {
                     )
                     .await?;
                     Ok(SessionConfigResponse {
+                        title_tool: registration,
                         modes: response.modes,
                         config_options: response.config_options,
                     })
@@ -1944,10 +2068,14 @@ impl AgentConnection for AcpConnection {
             session_id: session_id.clone(),
             connection: self.connection.clone(),
             config_options: config_opts.clone(),
+            startup_defaults: session
+                .default_config_task
+                .as_ref()
+                .map(|defaults| defaults.completion.clone()),
         }) as _)
     }
 
-    fn set_title(
+    fn set_session_title(
         &self,
         session_id: &acp_v2::SessionId,
         title: SharedString,
@@ -1984,7 +2112,7 @@ pub mod test_support {
 
     use acp_thread::{
         AgentSessionClientUserMessageIds, AgentSessionConfigOptions, AgentSessionModes,
-        AgentSessionRetry, AgentSessionTruncate, AgentTelemetry,
+        AgentSessionRetry, AgentSessionSetTitle, AgentSessionTruncate, AgentTelemetry,
     };
 
     use super::*;
@@ -2261,13 +2389,21 @@ pub mod test_support {
             self.inner.truncate(session_id, cx)
         }
 
-        fn set_title(
+        fn set_session_title(
             &self,
             session_id: &acp_v2::SessionId,
             title: SharedString,
             cx: &mut App,
         ) -> Option<Task<Result<SharedString>>> {
-            self.inner.set_title(session_id, title, cx)
+            self.inner.set_session_title(session_id, title, cx)
+        }
+
+        fn set_title(
+            &self,
+            session_id: &acp_v2::SessionId,
+            cx: &App,
+        ) -> Option<Rc<dyn AgentSessionSetTitle>> {
+            self.inner.set_title(session_id, cx)
         }
 
         fn telemetry(&self) -> Option<Rc<dyn AgentTelemetry>> {
@@ -6524,7 +6660,7 @@ mod tests {
         assert!(
             cx.update(|cx| harness
                 .connection
-                .set_title(&session_id, "local".into(), cx))
+                .set_session_title(&session_id, "local".into(), cx))
                 .is_none()
         );
         assert!(harness.title_requests.is_empty());
@@ -6537,7 +6673,7 @@ mod tests {
             .update(|cx| {
                 harness
                     .connection
-                    .set_title(&session_id, "  New title  ".into(), cx)
+                    .set_session_title(&session_id, "  New title  ".into(), cx)
             })
             .expect("advertised title");
         let (request, responder) = harness.title_requests.recv().await.expect("title request");
@@ -6837,6 +6973,7 @@ mod tests {
                         |_, _, _, _| {
                             async move {
                                 Ok(SessionConfigResponse {
+                                    title_tool: None,
                                     modes: None,
                                     config_options: Some(returned),
                                 })
@@ -7004,13 +7141,21 @@ mod tests {
                 config_state(None, Some(initial_options)).expect("initial config");
             let config_options = config_options.expect("config options");
             let mut receiver = config_options.rx.clone();
-            let _default_config_task = connection.apply_default_config_options(
+            let default_config_task = connection.apply_default_config_options(
                 &acp_v2::SessionId::new("session"),
                 &config_options,
                 &mut cx.to_async(),
             );
+            assert!(
+                default_config_task
+                    .completion
+                    .clone()
+                    .now_or_never()
+                    .is_none()
+            );
             cx.run_until_parked();
 
+            assert_eq!(default_config_task.completion.now_or_never(), Some(Ok(())));
             assert_eq!(
                 *config_options.config_options.borrow(),
                 acp_thread::config_options::from_v1(expected_options).expect("expected config"),
@@ -7188,6 +7333,7 @@ mod tests {
                     move |_, _, _, _| {
                         async move {
                             Ok(SessionConfigResponse {
+                                title_tool: None,
                                 modes: None,
                                 config_options: Some(initial_options),
                             })
@@ -7214,10 +7360,18 @@ mod tests {
             .get_mut(&session_id)
             .expect("registered session")
             .default_config_task = Some(defaults);
+        let mut startup = cx.update(|cx| {
+            connection
+                .session_config_options(&session_id, cx)
+                .expect("session config")
+                .wait_for_startup_defaults(cx)
+        });
         cx.run_until_parked();
         assert_eq!(requests.lock().expect("requests").len(), 1);
+        assert!((&mut startup).now_or_never().is_none());
         drop(thread);
         release_dropped_entities(cx);
+        assert!(startup.await.is_err());
 
         let replacement_options = vec![acp::SessionConfigOption::boolean(
             "web_search",
@@ -7237,6 +7391,7 @@ mod tests {
                     move |_, _, _, _| {
                         async move {
                             Ok(SessionConfigResponse {
+                                title_tool: None,
                                 modes: None,
                                 config_options: Some(replacement_options),
                             })
@@ -7277,6 +7432,7 @@ mod tests {
             session_id: acp_v2::SessionId::new("session"),
             connection: connection.connection.clone(),
             config_options: config,
+            startup_defaults: None,
         };
         let original = options.config_options();
         let unknown =
@@ -8742,6 +8898,7 @@ exit 7
         sessions.borrow_mut().insert(
             parent_session_id.clone(),
             AcpSession {
+                _title_tool: None,
                 thread: parent.downgrade(),
                 subagent_root: None,
                 replay: None,
@@ -9901,6 +10058,7 @@ exit 7
                                     handle_session_notification,
                                 );
                                 Ok(SessionConfigResponse {
+                                    title_tool: None,
                                     modes: None,
                                     config_options: Some(vec![acp::SessionConfigOption::boolean(
                                         "web_search",
@@ -10085,6 +10243,41 @@ exit 7
                 "abandoned load retained objects while the fake agent held its response: connection={connection_retained_before_response}, thread={thread_retained_before_response}"
             );
         }
+    }
+
+    #[gpui::test]
+    async fn temporary_session_close_waits_for_agent_acknowledgement(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (close_gate_tx, close_gate_rx) = async_channel::bounded(1);
+        let (connection, project, _, close_count, _, _, _keep_agent_alive) =
+            connect_fake_agent(Some(close_gate_rx), cx).await;
+        let thread = cx
+            .update(|cx| {
+                connection.clone().new_session(
+                    project,
+                    PathList::new(&[std::path::Path::new("/a")]),
+                    cx,
+                )
+            })
+            .await
+            .unwrap();
+        let session_id = cx.read(|cx| thread.read(cx).session_id().clone());
+        let mut closing = cx.update(|cx| connection.clone().close_temporary_session(thread, cx));
+        cx.run_until_parked();
+        assert_eq!(close_count.load(Ordering::SeqCst), 1);
+        assert!((&mut closing).now_or_never().is_none());
+
+        close_gate_tx.send(()).await.unwrap();
+        closing.await.unwrap();
+        assert!(!connection.sessions.borrow().contains_key(&session_id));
+        assert!(
+            !connection
+                .pending_sessions
+                .borrow()
+                .contains_key(&session_id)
+        );
+        assert_eq!(close_count.load(Ordering::SeqCst), 1);
     }
 
     #[gpui::test]
@@ -10536,11 +10729,23 @@ struct AcpSessionConfigOptions {
     session_id: acp_v2::SessionId,
     connection: ConnectionTo<Agent>,
     config_options: ConfigOptions,
+    startup_defaults: Option<Shared<oneshot::Receiver<()>>>,
 }
 
 impl acp_thread::AgentSessionConfigOptions for AcpSessionConfigOptions {
     fn config_options(&self) -> Vec<acp_v2::SessionConfigOption> {
         self.config_options.config_options.borrow().clone()
+    }
+
+    fn wait_for_startup_defaults(&self, cx: &mut App) -> Task<Result<()>> {
+        let Some(completion) = self.startup_defaults.clone() else {
+            return Task::ready(Ok(()));
+        };
+        cx.foreground_executor().spawn(async move {
+            completion
+                .await
+                .context("Session was released while applying startup defaults")
+        })
     }
 
     fn set_config_option(

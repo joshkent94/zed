@@ -2334,7 +2334,7 @@ fn build_command_windows(
 
         write!(
             exec,
-            "Set-Location -Path {} {} ",
+            "Set-Location -LiteralPath {} -ErrorAction Stop {} ",
             shell_kind
                 .try_quote(&working_dir)
                 .context("shell quoting")?,
@@ -3092,7 +3092,7 @@ mod tests {
             Some("remote_program".to_string()),
             &["arg1".to_string(), "arg2".to_string()],
             &input_env,
-            Some(r"C:\work".to_string()),
+            Some(r"C:\repo[1]".to_string()),
             None,
             env.clone(),
             PathStyle::Windows,
@@ -3110,7 +3110,9 @@ mod tests {
 
         let expected_non_interactive_exec = format!(
             "powershell.exe -E {}",
-            encode_utf16_base64(r"Set-Location -Path C:\work ; &remote_program arg1 arg2")
+            encode_utf16_base64(
+                r"Set-Location -LiteralPath 'C:\repo[1]' -ErrorAction Stop ; &remote_program arg1 arg2"
+            )
         );
         assert_eq!(command.program, "ssh");
         assert_eq!(
@@ -3154,7 +3156,9 @@ mod tests {
 
         let expected_interactive_exec = format!(
             "\"powershell.exe -E {}\"",
-            encode_utf16_base64(r"Set-Location -Path D:\code\test_python ; nu.exe")
+            encode_utf16_base64(
+                r"Set-Location -LiteralPath D:\code\test_python -ErrorAction Stop ; nu.exe"
+            )
         );
         assert_eq!(command.program, "ssh");
         assert_eq!(

@@ -654,6 +654,12 @@ message GitRepairWorktrees {
   uint64 repository_id = 2;
 }
 
+message ListProjectWorktrees {
+  uint64 project_id = 1;
+  string root = 2;
+  bool include_ancestors = 3;
+}
+
 message GitWorktreesResponse {
   repeated Worktree worktrees = 1;
 }
@@ -664,6 +670,7 @@ message Worktree {
   string sha = 3;
   bool is_main = 4;
   bool is_bare = 5;
+  bool is_prunable = 6;
 }
 
 message GitCreateWorktree {
@@ -798,4 +805,14 @@ message SearchCommits {
 
 message SearchCommitsResponse {
   repeated string shas = 1;
+}
+
+message GetWorktreePullRequest {
+  uint64 project_id = 1;
+  string worktree_path = 2;
+}
+
+message GetWorktreePullRequestResponse {
+  optional bytes pull_request_json = 1;
+  bool gh_unavailable = 2;
 }
