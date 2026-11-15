@@ -289,6 +289,8 @@ pub struct AgentSettingsContent {
     /// Favorite models to show at the top of the model selector.
     #[serde(default)]
     pub favorite_models: Vec<LanguageModelSelection>,
+    /// Model option IDs to hide in external agent pickers, keyed by agent ID.
+    pub external_agent_hidden_models: Option<HashMap<String, Vec<String>>>,
     /// Model to use for generating git commit messages. Defaults to default_model when not specified.
     pub commit_message_model: Option<LanguageModelSelection>,
     /// Whether to include project rules files (AGENTS.md, CLAUDE.md, .rules, etc.)
@@ -647,6 +649,7 @@ fn agent_profile_tools_schema(_: &mut schemars::SchemaGenerator) -> schemars::Sc
         "move_path",
         "read_file",
         "rename_symbol",
+        "set_zed_thread_title",
         "search_web",
         "skill",
         "spawn_agent",
@@ -1154,6 +1157,34 @@ impl std::fmt::Display for ToolPermissionMode {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn malformed_hidden_models_preserve_tool_permissions() {
+        use crate::{ParseStatus, RootUserSettings, UserSettingsContent};
+
+        let (content, status) = UserSettingsContent::parse_json(
+            r#"{
+                "agent": {
+                    "external_agent_hidden_models": {"claude-acp": "sonnet"},
+                    "tool_permissions": {"default": "deny"}
+                }
+            }"#,
+        );
+
+        assert!(matches!(status, ParseStatus::Failed { .. }));
+        let agent = content
+            .expect("settings content")
+            .content
+            .agent
+            .expect("agent settings");
+        assert_eq!(agent.external_agent_hidden_models, None);
+        assert_eq!(
+            agent
+                .tool_permissions
+                .and_then(|permissions| permissions.default),
+            Some(ToolPermissionMode::Deny)
+        );
+    }
 
     #[test]
     fn agent_config_option_value_serializes_value_id_as_string() {

@@ -50,6 +50,32 @@ pub(crate) fn fast_mode_button(id: impl Into<ElementId>, enabled: bool, cx: &App
         .icon_color(color)
 }
 
+pub(crate) fn modal_dropdown_button<M: gpui::ManagedView>(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    handle: &ui::PopoverMenuHandle<M>,
+) -> Button {
+    let open = handle.clone();
+    let close = handle.clone();
+    Button::new(id, label)
+        .tab_index(0_isize)
+        .aria_role(gpui::Role::ComboBox)
+        .aria_expanded(handle.is_deployed())
+        .on_a11y_action(gpui::AccessibleAction::Expand, move |_, window, cx| {
+            open.show(window, cx)
+        })
+        .on_a11y_action(gpui::AccessibleAction::Collapse, move |_, _, cx| {
+            close.hide(cx)
+        })
+        .style(ButtonStyle::Outlined)
+        .size(ButtonSize::Medium)
+        .end_icon(
+            Icon::new(IconName::ChevronUpDown)
+                .size(IconSize::XSmall)
+                .color(Color::Muted),
+        )
+}
+
 pub(crate) fn thinking_effort_trigger(
     id: impl Into<ElementId>,
     label: impl Into<SharedString>,

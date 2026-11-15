@@ -13,6 +13,7 @@ pub mod prompt_capabilities;
 pub mod subagents;
 mod submission;
 mod terminal;
+mod workspace_tools;
 pub use ::terminal::HeadlessTerminal;
 use action_log::{ActionLog, ActionLogTelemetry};
 use agent_client_protocol::{schema::MaybeUndefined, v1::schema as acp_v1, v2::schema as acp_v2};
@@ -59,6 +60,7 @@ use util::markdown::{MarkdownCodeBlock, MarkdownEscaped};
 use util::path_list::PathList;
 use util::{ResultExt, paths::PathStyle};
 use uuid::Uuid;
+pub use workspace_tools::*;
 
 pub(crate) enum MetadataUpdate {
     V1(MaybeUndefined<acp_v2::Meta>),
@@ -3881,6 +3883,7 @@ pub struct AcpThread {
     /// Set when this session is an ACP subagent announced by its parent.
     subagent_association: Option<subagents::SubagentAssociation>,
     provisional_title: Option<SharedString>,
+    first_prompt_title: Option<SharedString>,
     entries: Vec<AgentThreadEntry>,
     cursors: cursors::SessionCursors,
     // Notices stay with the live session, but never enter conversation history or exports.
@@ -4080,6 +4083,7 @@ pub enum AcpThreadEvent {
         activity_generation: u64,
         activity_duration: Option<Duration>,
         stop_reason: Option<acp_v2::StopReason>,
+        entry_range: Range<usize>,
     },
     Error,
     ConnectionLost,
@@ -4132,6 +4136,7 @@ pub enum LoadError {
         minimum_version: SharedString,
     },
     FailedToInstall(SharedString),
+    TransportClosed(SharedString),
     Exited {
         status: ExitStatus,
         stderr: Option<SharedString>,
@@ -4154,7 +4159,7 @@ impl Display for LoadError {
             }
             LoadError::FailedToInstall(msg) => write!(f, "Failed to install: {msg}"),
             LoadError::Exited { status, .. } => write!(f, "Server exited with status {status}"),
-            LoadError::Other(msg) => write!(f, "{msg}"),
+            LoadError::TransportClosed(msg) | LoadError::Other(msg) => write!(f, "{msg}"),
         }
     }
 }
@@ -4259,6 +4264,7 @@ impl AcpThread {
             visible_plan: None,
             plan_change_count: 0,
             provisional_title: None,
+            first_prompt_title: None,
             project,
             running_turn: None,
             turn_id: 0,
@@ -4415,6 +4421,21 @@ impl AcpThread {
             .title
             .clone()
             .or_else(|| self.provisional_title.clone())
+    }
+
+    pub fn first_prompt_title(&self) -> Option<&SharedString> {
+        self.first_prompt_title.as_ref()
+    }
+
+    pub fn set_first_prompt_title(&mut self, title: SharedString, cx: &mut Context<Self>) {
+        if self.first_prompt_title.is_none() {
+            self.first_prompt_title = Some(title.clone());
+            if self.title().is_none() {
+                self.set_provisional_title(title, cx);
+            } else {
+                cx.emit(AcpThreadEvent::TitleUpdated);
+            }
+        }
     }
 
     pub fn has_provisional_title(&self) -> bool {
@@ -5116,6 +5137,7 @@ impl AcpThread {
                     activity_generation: self.activity.generation(),
                     activity_duration: self.activity.duration(),
                     stop_reason: stop_reason.clone(),
+                    entry_range: self.activity.first_entry_index()..self.entries.len(),
                 });
             }
             if self.subagent_association.is_some()
@@ -6420,29 +6442,17 @@ impl AcpThread {
         }
     }
 
+    pub fn can_set_title(&mut self, cx: &mut Context<Self>) -> bool {
+        self.connection.set_title(self.session_id(), cx).is_some()
+    }
+
     pub fn set_title(&mut self, title: SharedString, cx: &mut Context<Self>) -> Task<Result<()>> {
         let had_provisional = self.provisional_title.take().is_some();
         if self.session_info.title.as_ref() != Some(&title) {
             self.session_info.title = Some(title.clone());
             cx.emit(AcpThreadEvent::TitleUpdated);
-            if let Some(request) = self
-                .connection
-                .set_title(self.session_id(), title.clone(), cx)
-            {
-                return cx.spawn(async move |thread, cx| {
-                    let stored = request.await?;
-                    if stored != title {
-                        thread.update(cx, |thread, cx| {
-                            if thread.session_info.title.as_ref() == Some(&title) {
-                                thread.update_session_info(
-                                    acp_v2::SessionInfoUpdate::new().title(stored.to_string()),
-                                    cx,
-                                );
-                            }
-                        })?;
-                    }
-                    Ok(())
-                });
+            if let Some(set_title) = self.connection.set_title(self.session_id(), cx) {
+                return set_title.run(title, cx);
             }
         } else if had_provisional {
             cx.emit(AcpThreadEvent::TitleUpdated);
@@ -7647,6 +7657,10 @@ impl AcpThread {
         self.submit(message, true, cx)
     }
 
+    pub fn has_submission_receipts(&self) -> bool {
+        self.submissions.receipt_transport().is_some()
+    }
+
     /// Sends a prompt without displaying a user-message bubble for it.
     /// This is used for native slash commands (e.g. `/compact`) that run a turn
     /// which produces its own thread entry (like the compaction summary). The
@@ -7996,6 +8010,7 @@ impl AcpThread {
                             activity_generation: this.activity.generation(),
                             activity_duration: this.activity.duration(),
                             stop_reason,
+                            entry_range: first_entry_index..this.entries.len(),
                         });
                         Ok(Some(r))
                     }
@@ -22319,15 +22334,26 @@ mod tests {
         fn set_title(
             &self,
             _session_id: &acp_v2::SessionId,
-            title: SharedString,
-            _cx: &mut App,
-        ) -> Option<Task<Result<SharedString>>> {
-            self.set_title_calls.borrow_mut().push(title.clone());
-            Some(Task::ready(Ok(title)))
+            _cx: &App,
+        ) -> Option<Rc<dyn AgentSessionSetTitle>> {
+            Some(Rc::new(FakeAgentSessionSetTitle {
+                calls: self.set_title_calls.clone(),
+            }))
         }
 
         fn into_any(self: Rc<Self>) -> Rc<dyn Any> {
             self
+        }
+    }
+
+    struct FakeAgentSessionSetTitle {
+        calls: Rc<RefCell<Vec<SharedString>>>,
+    }
+
+    impl AgentSessionSetTitle for FakeAgentSessionSetTitle {
+        fn run(&self, title: SharedString, _cx: &mut App) -> Task<Result<()>> {
+            self.calls.borrow_mut().push(title);
+            Task::ready(Ok(()))
         }
     }
 

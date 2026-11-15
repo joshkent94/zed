@@ -7,7 +7,7 @@ use std::path::{Component, Path};
 use std::sync::{Arc, LazyLock};
 
 use anyhow::Context as _;
-use collections::{HashSet, IndexMap};
+use collections::{HashMap, HashSet, IndexMap};
 use fs::Fs;
 use futures::channel::oneshot;
 use gpui::{App, Pixels, SharedString, px};
@@ -231,6 +231,7 @@ pub struct AgentSettings {
     pub thread_summary_model: Option<LanguageModelSelection>,
     pub compaction_model: Option<LanguageModelSelection>,
     pub favorite_models: Vec<LanguageModelSelection>,
+    pub external_agent_hidden_models: HashMap<String, Vec<String>>,
     pub default_profile: AgentProfileId,
     pub profiles: IndexMap<AgentProfileId, AgentProfileSettings>,
 
@@ -801,6 +802,7 @@ impl Settings for AgentSettings {
             thread_summary_model: agent.thread_summary_model,
             compaction_model: agent.compaction_model,
             favorite_models: agent.favorite_models,
+            external_agent_hidden_models: agent.external_agent_hidden_models.unwrap_or_default(),
             default_profile: AgentProfileId(agent.default_profile.unwrap()),
             profiles: agent
                 .profiles

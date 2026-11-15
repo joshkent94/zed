@@ -603,6 +603,7 @@ mod tests {
             thread_summary_model: None,
             compaction_model: None,
             favorite_models: vec![],
+            external_agent_hidden_models: Default::default(),
             default_profile: AgentProfileId::default(),
             profiles: Default::default(),
             notify_when_agent_waiting: NotifyWhenAgentWaiting::default(),

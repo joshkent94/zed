@@ -34,6 +34,9 @@ pub enum PanelEvent {
 pub use proto::PanelId;
 
 pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
+    fn suppresses_welcome_page(&self, _cx: &App) -> bool {
+        false
+    }
     fn persistent_name() -> &'static str;
     fn panel_key() -> &'static str;
     /// The `Focusable::focus_handle` root identifies the panel's subtree for containment checks
@@ -102,6 +105,7 @@ pub trait Panel: Focusable + EventEmitter<PanelEvent> + Render + Sized {
 
 pub trait PanelHandle: Send + Sync {
     fn panel_id(&self) -> EntityId;
+    fn suppresses_welcome_page(&self, cx: &App) -> bool;
     fn persistent_name(&self) -> &'static str;
     fn panel_key(&self) -> &'static str;
     fn position(&self, window: &Window, cx: &App) -> DockPosition;
@@ -155,6 +159,9 @@ where
         Entity::entity_id(self)
     }
 
+    fn suppresses_welcome_page(&self, cx: &App) -> bool {
+        self.read(cx).suppresses_welcome_page(cx)
+    }
     fn persistent_name(&self) -> &'static str {
         T::persistent_name()
     }

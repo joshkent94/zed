@@ -30,6 +30,13 @@ pub struct Terminals {
 }
 
 impl Project {
+    pub fn has_open_terminals(&self) -> bool {
+        self.terminals
+            .local_handles
+            .iter()
+            .any(|terminal| terminal.upgrade().is_some())
+    }
+
     pub fn active_entry_directory(&self, cx: &App) -> Option<PathBuf> {
         let entry_id = self.active_entry()?;
         let worktree = self.worktree_for_entry(entry_id, cx)?;

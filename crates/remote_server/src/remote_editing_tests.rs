@@ -87,6 +87,92 @@ use util::{
     rel_path::rel_path,
 };
 
+#[cfg(unix)]
+#[gpui::test]
+async fn test_pull_request_lookup_uses_existing_remote_connection(
+    cx: &mut TestAppContext,
+    server_cx: &mut TestAppContext,
+) {
+    use std::os::unix::fs::PermissionsExt as _;
+    let directory = tempfile::tempdir().expect("create test directory");
+    let root = directory.path().join("repo [1]");
+    std::fs::create_dir(&root).expect("create worktree");
+    let bin = root.join("custom bin");
+    std::fs::create_dir(&bin).expect("create worktree bin directory");
+    let executable = bin.join("gh");
+    let environment = HashMap::from_iter([
+        ("PATH".to_string(), "custom bin".to_string()),
+        (
+            "EXPECTED_ROOT".to_string(),
+            root.canonicalize()
+                .expect("canonical worktree path")
+                .display()
+                .to_string(),
+        ),
+    ]);
+    let fs = FakeFs::new(server_cx.executor());
+    let (project, headless) = init_test(&fs, cx, server_cx).await;
+    headless.update(server_cx, |server, cx| {
+        server.environment = cx.new(|cx| {
+            project::ProjectEnvironment::new(
+                Some(environment),
+                server.worktree_store.downgrade(),
+                None,
+                true,
+                cx,
+            )
+        });
+    });
+    cx.executor().allow_parking();
+    let client = project.read_with(cx, |project, cx| {
+        project.remote_client().unwrap().read(cx).proto_client()
+    });
+    let lookup = || {
+        client.request(proto::GetWorktreePullRequest {
+            project_id: proto::REMOTE_SERVER_PROJECT_ID,
+            worktree_path: root.display().to_string(),
+        })
+    };
+    assert!(
+        lookup()
+            .await
+            .expect("remote lookup response")
+            .gh_unavailable
+    );
+    let write_gh = |body: &str| {
+        std::fs::write(&executable, format!("#!/bin/sh\n{body}\n")).expect("write gh fixture");
+    };
+    write_gh(
+        r#"[ "$(pwd -P)" = "$EXPECTED_ROOT" ] || exit 2
+[ "$#" = 4 ] && [ "$*" = "pr view --json state,isDraft,url" ] || exit 2
+printf '%s' '{"state":"OPEN","isDraft":false,"url":"https://example.com/pull/1"}'"#,
+    );
+    std::fs::set_permissions(&executable, std::fs::Permissions::from_mode(0o700))
+        .expect("make gh fixture executable");
+    let response = lookup().await.expect("remote lookup response");
+    assert!(!response.gh_unavailable);
+    assert_eq!(
+        response.pull_request_json.as_deref(),
+        Some(&br#"{"state":"OPEN","isDraft":false,"url":"https://example.com/pull/1"}"#[..])
+    );
+    for body in ["exit 4", "echo 'HTTP 401: Bad credentials' >&2; exit 1"] {
+        write_gh(body);
+        assert!(
+            lookup()
+                .await
+                .expect("remote lookup response")
+                .gh_unavailable
+        );
+    }
+    write_gh("echo 'no pull requests found' >&2; exit 1");
+    assert_eq!(
+        lookup().await.expect("remote lookup response"),
+        Default::default()
+    );
+    write_gh("exit 2");
+    assert!(lookup().await.is_err());
+}
+
 #[gpui::test]
 async fn test_remote_auto_fetch(cx: &mut TestAppContext, server_cx: &mut TestAppContext) {
     use project::{
@@ -4571,6 +4657,7 @@ async fn test_remote_root_repo_common_dir(cx: &mut TestAppContext, server_cx: &m
             sha: "abc123".into(),
             is_main: false,
             is_bare: false,
+            is_prunable: false,
         },
     )
     .await;
